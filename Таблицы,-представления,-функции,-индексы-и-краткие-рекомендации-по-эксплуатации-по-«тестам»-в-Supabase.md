@@ -1,277 +1,557 @@
-## Таблицы
+### Таблицы
 
-### `test_runs`
+#### `test_runs`
 
-**Назначение:** карточка прогона.
-
-**Поля (ключевые):**
+**Назначение:** карточка прогона тестов (run).
+**Ключевые поля:**
 
 * `id uuid` — PK
-* `architecture_id uuid` → `architectures.id`
-* `profile_id uuid null` → `test_profiles.id`
+* `architecture_id uuid` — FK → `architectures.id`
+* `profile_id uuid null` — FK → `test_profiles.id`
 * `mode public.test_mode` — `"AI" | "Cloud" | "Hybrid"`
 * `layer public.test_layer` — `"Technical" | "Application" | "Business"`
 * `scope jsonb`, `config jsonb`, `metrics jsonb null`
 * `status public.test_status` — `"queued" | "running" | "stopped" | "failed" | "completed" | "aborted"`
 * `started_at timestamptz null`, `ended_at timestamptz null`
 * `progress_pct numeric null`
-* бюджет/стоимость: `cost_budget_usd`, `cost_actual_usd`, `delta_revenue_usd`
-
-**Индексы:** PK по `id` (стандарт).
+* Бюджет/стоимость: `cost_budget_usd`, `cost_actual_usd`, `delta_revenue_usd`
+  **Связи (FK):** `fk_test_runs_arch` → `architectures(id)`, `test_runs_profile_id_fkey` → `test_profiles(id)`
+  **Индексы:** PK по `id` + частичные/доп. индексы по реальным запросам (см. представления ниже).
 
 ---
 
-### `test_run_events`  *(партиционирована по месяцу по `created_at`)*
+#### `test_run_events` (партиционированная)
 
-**Назначение:** журнал событий прогона (источник для UI + Realtime).
+**Назначение:** журнал событий прогона (то, что стримится в UI).
+**Схема:** родитель `public.test_run_events` с RANGE-партиционированием по `created_at`.
+**Дети (пример текущего набора):**
 
-**Родитель:** `public.test_run_events` (range partition by month on `created_at`).
-**Дети (примеры):**
-`test_run_events_v2_2025_08`, `…_2025_09`, `…_2025_10`, `…_2025_11`, `…_2025_12`, `…_2026_01`, `…_2026_02`, и `test_run_events_default` (DEFAULT-партиция).
+* `test_run_events_v2_2025_08`
+* `test_run_events_v2_2025_09`
+* `test_run_events_v2_2025_10`
+* `test_run_events_v2_2025_11`
+* `test_run_events_v2_2025_12`
+* `test_run_events_v2_2026_01`
+* `test_run_events_v2_2026_02`
+* `test_run_events_default` (DEFAULT-партиция)
 
-**Поля:**
+**Поля (единообразно у всех партиций):**
 
 * `id bigint` — PK
-* `run_id uuid`
+* `run_id uuid` — логический FK на `test_runs.id`
 * `kind text`
 * `payload jsonb`
 * `created_at timestamptz`
-* `external_id text null` *(для идемпотентности)*
+* `external_id text null` (для идемпотентного ingestion)
 
-**Индексы (на КАЖДОЙ партиции):**
+**Ключевые индексы (на каждом ребёнке):**
 
-* **рабочий:**
-  `CREATE INDEX ON <child> (run_id, created_at DESC) INCLUDE (id, kind);`
-* **идемпотентность:**
-  `CREATE UNIQUE INDEX ON <child> (run_id, external_id) WHERE external_id IS NOT NULL;`
-* *(опционально)* GIN по `payload` (jsonb\_path\_ops) — по необходимости.
-
-> Примечание: «родительского» partitioned-индекса нет (PG-совместимость); план строится по детским индексам.
-
-**Легаси:** `test_run_events_old` — больше не используется (из Realtime исключена).
-
----
-
-### Прочие таблицы (как было)
-
-* `test_results` — результаты правил/целей (pass/fail, агрегаты).
-* `test_targets` — цели/правила для расчёта.
-* `test_run_samples` — лёгкие сэмплы (ts, key, value).
-* `test_metrics` — таймсерис по сущностям.
-* `test_points` — «сырые» точки метрик.
-* `test_events` — структурированные текстовые события.
-* `test_ai_insights` — авто-инсайты.
-* `test_artifacts` — артефакты прогона.
-* `test_costs` — стоимость по сервисам.
-* `test_entities_summary` — агрегаты по сущностям.
-* `test_profiles` — профили запусков.
-
-(Схемы этих таблиц без изменений vs прошлой версии справки.)
-
----
-
-## Представления (views) — кратко
-
-* `v_test_runs_current_or_last` — активный или последний run по архитектуре.
-* `v_test_runs_enriched` — `test_runs` + имена архитектуры/профиля.
-* `v_test_runs_summary_by_arch_layer` — агрегаты статусов.
-* `v_test_run_overview` — длительность + число целей (узлы/связи) + конфликт архитектуры.
-* `v_test_run_summary` — `targets/passed/failed/no_data`.
-* `v_test_target_overview` — число целей по типу.
-* `v_test_targets_eval` — нормализует `rule/observed`, считает `points`.
-* `v_test_target_eval` — реальная оценка `value/pass` по окну.
-* `v_test_targets_detailed` — цели с «человеческими» именами.
-
----
-
-## Материализованная вьюха
-
-### `mv_test_run_summary`
-
-**Назначение:** быстрое саммари по прогону для UI/графиков.
-**Ключи:** `run_id` (уникален).
-
-**Индекс:**
-`CREATE UNIQUE INDEX ux_mv_test_run_summary_run ON public.mv_test_run_summary(run_id);`
-
-**Обновление:**
-
-* Функция:
+* Рабочий индекс под seek-пагинацию и сортировку:
 
   ```sql
-  create or replace function public.refresh_mv_test_run_summary()
-  returns void
-  language plpgsql
-  security definer
-  set search_path = public
-  as $$
-  begin
-    if exists (select 1 from pg_indexes where schemaname='public' and indexname='ux_mv_test_run_summary_run') then
-      execute 'refresh materialized view concurrently public.mv_test_run_summary';
-    else
-      execute 'refresh materialized view public.mv_test_run_summary';
-    end if;
-  end $$;
+  CREATE INDEX ON public.<child> (run_id, created_at DESC) INCLUDE (id, kind);
   ```
-* Вызывается после перевода run в терминальный статус (см. API), либо вручную.
+* Идемпотентность:
+
+  ```sql
+  CREATE UNIQUE INDEX ON public.<child> (run_id, external_id)
+  WHERE external_id IS NOT NULL;
+  ```
+* (опционально) уникальность по `payload->>'event_id'`:
+
+  ```sql
+  CREATE UNIQUE INDEX ON public.<child> (run_id, (payload->>'event_id'))
+  WHERE payload ? 'event_id';
+  ```
+
+> **План/использование:** запрос `WHERE run_id = $1 ORDER BY created_at DESC, id DESC LIMIT N` режется до нужных партиций по констрейнтам и бьёт по индексу.
 
 ---
 
-## RPC / функции
+#### `test_results`
 
-### Пагинация событий (стабильная сигнатура)
+**Назначение:** результаты правил/целей (pass/fail, агрегаты).
+**Поля (основные):**
+`id uuid` (PK), `run_id uuid` (FK → `test_runs`), `ref_id uuid`, `kind text` (`node|link|...`),
+`metric text`, `observed jsonb`, `rule jsonb`, `pass boolean`, `period tstzrange null`.
+
+---
+
+#### `test_targets`
+
+**Назначение:** цели/правила для расчёта.
+**Поля:**
+`run_id uuid`, `ref_id uuid`, `kind text`, `metric text`,
+`op public.compare_op`, `agg public.agg_kind`, `goal numeric`, `time_window interval`.
+
+---
+
+#### `test_run_samples`
+
+**Назначение:** лёгкие сэмплы (ts, key, value) для гистограмм/мини-метрик UI.
+**Поля:** `run_id uuid`, `ts timestamptz`, `key text`, `value numeric`.
+
+---
+
+#### `test_metrics`
+
+**Назначение:** таймсерис по сущностям (компонент/связь).
+**Поля:** `run_id uuid`, `entity_id uuid`, `entity_type text`, `metric text`, `tags jsonb`, `ts timestamptz`, `value numeric`.
+
+---
+
+#### `test_points`
+
+**Назначение:** «сырые» точки метрик (источник для агрегатов/целей).
+**Поля:** `run_id uuid`, `ref_id uuid`, `kind text`, `metric text`, `tags jsonb`, `ts timestamptz`, `value numeric`.
+
+---
+
+#### `test_events`
+
+**Назначение:** структурированные текстовые события.
+**Поля:** `id bigserial`, `run_id uuid`, `level text`, `message text`, `code text null`, `data jsonb`, `source jsonb`, `ts timestamptz`.
+
+---
+
+#### `test_ai_insights`
+
+**Назначение:** авто-инсайты.
+**Поля:** `id bigserial`, `run_id uuid`, `title text`, `insight text`, `severity text null`, `actions jsonb null`, `ts timestamptz`.
+
+---
+
+#### `test_artifacts`
+
+**Назначение:** артефакты прогона.
+**Поля:**
+`id uuid` (PK), `run_id uuid`, `kind public.artifact_kind` (`report|trace|log|screenshot|csv|json|har`),
+`storage_path text`, `content_type text`, `size_bytes int8`, `title text`, `created_at timestamptz`.
+
+---
+
+#### `test_costs`
+
+**Назначение:** стоимость по сервисам.
+**Поля:** `run_id uuid`, `provider text`, `region text`, `service text`, `amount_usd numeric`, `usage jsonb`.
+
+---
+
+#### `test_entities_summary`
+
+**Назначение:** агрегаты по сущностям (компонент/связь), статусы/SLO.
+**Поля:** `run_id uuid`, `entity_id uuid`, `entity_type text`, `status text`, `summary jsonb`, `slo jsonb`, `service_name text`, `region`, `zone`.
+
+---
+
+#### `test_profiles`
+
+**Назначение:** профили запусков.
+**Поля (основные):**
+`id uuid` (PK), `project_id uuid`, `name text`, `is_default bool`,
+`layer public.test_layer null`, `mode public.test_mode`,
+параметры в `scope/load_profile/data_profile/... jsonb`,
+`created_by`, `created_at`, `updated_at`.
+
+---
+
+### Представления (views)
+
+* `v_test_runs_current_or_last` — один ряд на архитектуру: активный (`running|queued`) либо последний, поля `rn=1`.
+* `v_test_runs_enriched` — `test_runs` + `architectures.name/type` + `test_profiles.name`.
+* `v_test_runs_summary_by_arch_layer` — агрегации по статуса/слою/архитектуре.
+* `v_test_run_overview` — длительность прогона, кол-во целей (узлы/связи), флаг конфликтов архитектуры.
+* `v_test_run_summary` — `targets / passed / failed / no_data` из `v_test_targets_eval`.
+* `v_test_targets_eval` — нормализация `rule/observed` → `agg/op/goal/value/points/pass`.
+* `v_test_target_eval` — фактический расчёт `value` по `test_points` в окне `time_window`.
+* `v_test_target_overview` — число целей на `run_id` по видам.
+* `v_test_targets_detailed` — детализированное представление целей (имена компонентов/связей и т.д.).
+
+> Полные DDL этих вьюх у тебя уже выгружены (из дампа), мы на них опирались.
+
+---
+
+### Материализованные вьюхи
+
+#### `mv_test_run_summary`
+
+**Назначение:** быстрый «срез» по run: тайминги, статус, число событий, `last_event_at`.
+**DDL (суть):**
 
 ```sql
-create or replace function public.test_run_events_page(
-  p_run_id   uuid,
-  p_since    timestamptz default null,
-  p_from_id  bigint      default null,  -- seek-курсор по id
-  p_limit    int         default 200
+CREATE MATERIALIZED VIEW IF NOT EXISTS public.mv_test_run_summary AS
+SELECT
+  tr.id AS run_id,
+  tr.architecture_id,
+  tr.mode,
+  tr.layer,
+  tr.status,
+  tr.started_at,
+  tr.ended_at,
+  (EXTRACT(EPOCH FROM (COALESCE(tr.ended_at, NOW()) - tr.started_at))*1000)::bigint AS duration_ms,
+  MAX(e.created_at) AS last_event_at,
+  COUNT(*) AS events_total
+FROM public.test_runs tr
+LEFT JOIN public.test_run_events e ON e.run_id = tr.id
+GROUP BY tr.id, tr.architecture_id, tr.mode, tr.layer, tr.status, tr.started_at, tr.ended_at;
+
+CREATE UNIQUE INDEX IF NOT EXISTS ux_mv_test_run_summary_run
+  ON public.mv_test_run_summary(run_id);
+```
+
+**Обновление:**
+`REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_test_run_summary;`
+
+---
+
+### RPC/функции
+
+* `test_run_start(p_architecture_id uuid, p_profile_id uuid DEFAULT null, p_mode text DEFAULT null, p_layer text DEFAULT null, p_scope jsonb DEFAULT '{}'::jsonb, p_config jsonb DEFAULT '{}'::jsonb) RETURNS test_runs` — создать run, `started_at=now()`.
+
+* `test_run_update(p_run_id uuid, p_status test_status DEFAULT null, p_progress numeric DEFAULT null, p_metrics jsonb DEFAULT null, p_mark_finished boolean DEFAULT false) RETURNS test_runs` — атомарные обновления статуса/прогресса/метрик, корректное завершение.
+
+* `test_run_dequeue() RETURNS test_runs` (SECURITY DEFINER) — снять самый старый `queued` → `running` (SKIP LOCKED).
+
+* `test_run_abort_if_running(p_architecture_id uuid) RETURNS test_runs` (SECURITY DEFINER) — отменить активный `running|queued` у архитектуры, с `ended_at`.
+
+* `test_run_finish(p_run_id uuid) RETURNS void` — поставить `ended_at=now()`.
+
+* `test_run_sample_add(p_run_id uuid, p_key text, p_value numeric, p_ts timestamptz default now()) RETURNS void` (SECURITY DEFINER) — добавить сэмпл в `test_run_samples`.
+
+* `test_result_put(p_run_id uuid, p_ref_id uuid, p_kind text, p_metric text, p_rule jsonb, p_observed jsonb, p_pass boolean, p_period tstzrange default null) RETURNS uuid` — вставить результат, вернуть `id`.
+
+* `test_seed_slo_run(p_architecture_id uuid, p_project_id uuid default null) RETURNS uuid` — автосоздание run + целей SLO из компонентов/связей.
+
+* `test_status_can_transition(old test_status, new test_status) RETURNS boolean` (IMMUTABLE) — допустимые переходы статусов.
+
+* **RPC-пагинация событий** (устойчиво, одна сигнатура):
+
+  ```sql
+  CREATE OR REPLACE FUNCTION public.test_run_events_page(
+    p_run_id uuid,
+    p_after_created_at timestamptz DEFAULT NULL,
+    p_after_id bigint DEFAULT NULL,
+    p_limit int DEFAULT 200
+  )
+  RETURNS TABLE (
+    id bigint,
+    run_id uuid,
+    kind text,
+    payload jsonb,
+    created_at timestamptz
+  )
+  LANGUAGE sql
+  STABLE
+  AS $$
+    SELECT e.id, e.run_id, e.kind, e.payload, e.created_at
+    FROM public.test_run_events e
+    WHERE e.run_id = p_run_id
+      AND (
+        p_after_created_at IS NULL
+        OR (e.created_at, e.id) < (p_after_created_at, p_after_id)
+      )
+    ORDER BY e.created_at DESC, e.id DESC
+    LIMIT CASE WHEN p_limit IS NULL OR p_limit < 1 THEN 200 ELSE p_limit END
+  $$;
+  ```
+
+**Права на RPC:**
+
+```sql
+REVOKE ALL ON FUNCTION public.test_run_events_page(uuid,timestamptz,bigint,int) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.test_run_events_page(uuid,timestamptz,bigint,int)
+  TO authenticated, service_role;
+```
+
+---
+
+### RLS и привилегии
+
+**На `test_run_events` (родитель, наследуется детьми):**
+
+```sql
+ALTER TABLE public.test_run_events ENABLE ROW LEVEL SECURITY;
+
+-- читать события можно, если можно читать run
+DROP POLICY IF EXISTS "tre.select_if_can_read" ON public.test_run_events;
+CREATE POLICY "tre.select_if_can_read"
+ON public.test_run_events
+FOR SELECT
+USING ( public.can_read_run(run_id) );
+
+-- вставлять может владелец run (автор архитектуры/запуска)
+DROP POLICY IF EXISTS "tre.insert_if_owner" ON public.test_run_events;
+CREATE POLICY "tre.insert_if_owner"
+ON public.test_run_events
+FOR INSERT
+WITH CHECK (
+  EXISTS (
+    SELECT 1
+    FROM public.test_runs tr
+    WHERE tr.id = test_run_events.run_id
+      AND tr.created_by = auth.uid()
+  )
+);
+```
+
+> Если дети не наследуют политики (зависит от DDL) — продублированы эквивалентные `tre_v2.*` на каждом ребёнке. В текущем состоянии у тебя **есть** `tre_v2.insert_if_owner` и `tre_v2.select_if_can_read` на детях.
+
+**На `test_runs`** — политики владения (select/insert/update/delete только владельцу архитектуры); оставляем как у тебя.
+
+---
+
+### Realtime (логические репликации)
+
+Публикация: `supabase_realtime`
+
+* Родитель `test_run_events` добавлен в публикацию.
+* Включено **`publish_via_partition_root = true`** (см. твой чек: `pubviaroot: true`) — дети охватываются через родителя.
+* В публикации также `test_runs` (и др., как у тебя).
+
+Проверка:
+
+```sql
+SELECT pubname, pubviaroot
+FROM pg_publication
+WHERE pubname = 'supabase_realtime';
+-- pubviaroot = true
+```
+
+---
+
+## Производительность / операции
+
+### Индексы (итоговые, ключевые)
+
+* **События:** на *каждом ребёнке* `test_run_events_*`:
+
+  ```sql
+  CREATE INDEX ON public.<child> (run_id, created_at DESC) INCLUDE (id, kind);
+  CREATE UNIQUE INDEX ON public.<child> (run_id, external_id) WHERE external_id IS NOT NULL;
+  -- опционально:
+  -- CREATE UNIQUE INDEX ON public.<child> (run_id, (payload->>'event_id')) WHERE payload ? 'event_id';
+  ```
+* **Матвьюха:** `ux_mv_test_run_summary_run (run_id)` — уникальный, под `REFRESH CONCURRENTLY`.
+
+**Проверка здоровья индексов по детям (булевы флаги):** у тебя сейчас **true/true** на всех детях.
+
+---
+
+### Партиционирование — автосоздание и ретеншн
+
+**Автосоздание следующего месяца (идемпотентный DO-блок):**
+
+```sql
+DO $$
+DECLARE
+  p_start timestamptz := date_trunc('month', now()) + interval '1 month';
+  p_end   timestamptz := p_start + interval '1 month';
+  p_name  text := format('test_run_events_v2_%s', to_char(p_start, 'YYYY_MM'));
+BEGIN
+  EXECUTE format(
+    'CREATE TABLE IF NOT EXISTS public.%I
+       PARTITION OF public.test_run_events
+       FOR VALUES FROM (%L) TO (%L);',
+    p_name, p_start, p_end
+  );
+
+  EXECUTE format(
+    'CREATE INDEX IF NOT EXISTS %I ON public.%I (run_id, created_at DESC) INCLUDE (id, kind);',
+    p_name||'_run_id_created_at_id_kind_idx', p_name
+  );
+
+  EXECUTE format(
+    'CREATE UNIQUE INDEX IF NOT EXISTS %I ON public.%I (run_id, external_id) WHERE external_id IS NOT NULL;',
+    p_name||'_run_id_external_id_created_at_idx', p_name
+  );
+END $$;
+```
+
+**Ретеншн: дроп партиций старше N месяцев (по имени, без парсинга bounds):**
+
+```sql
+DO $$
+DECLARE
+  keep_months int := 6; -- менять по политике хранения
+  cutoff date := date_trunc('month', current_date) - (keep_months || ' months')::interval;
+  r record;
+BEGIN
+  FOR r IN
+    SELECT c.relname AS child,
+           make_date( (rx)[1]::int, (rx)[2]::int, 1 ) AS month_start
+    FROM (
+      SELECT c.relname,
+             regexp_match(c.relname, '(\d{4})_(\d{2})') AS rx
+      FROM pg_inherits i
+      JOIN pg_class p ON p.oid = i.inhparent
+      JOIN pg_class c ON c.oid = i.inhrelid
+      JOIN pg_namespace n ON n.oid = c.relnamespace
+      WHERE n.nspname='public'
+        AND p.relname='test_run_events'
+        AND c.relname LIKE 'test_run_events\_%\_%' ESCAPE '\'
+    ) s
+    WHERE rx IS NOT NULL
+  LOOP
+    IF r.month_start < cutoff::date THEN
+      EXECUTE format('DROP TABLE IF EXISTS public.%I CASCADE;', r.child);
+    END IF;
+  END LOOP;
+END $$;
+```
+
+---
+
+### Grafana (Postgres datasource)
+
+**1) Ingest rate (per minute):**
+
+```sql
+SELECT
+  date_trunc('minute', created_at) AS time,
+  count(*) AS events
+FROM public.test_run_events
+WHERE run_id = cast(${run_id} AS uuid)
+  AND created_at BETWEEN ${__from:date} AND ${__to:date}
+GROUP BY 1
+ORDER BY 1;
+```
+
+**2) RT staleness (сек):**
+
+```sql
+SELECT
+  extract(epoch FROM (now() - max(created_at)))::int AS staleness_sec
+FROM public.test_run_events
+WHERE run_id = cast(${run_id} AS uuid)
+  AND created_at BETWEEN ${__from:date} AND ${__to:date};
+```
+
+**3) Перцентили latency\_ms из payload (по минутам):**
+
+```sql
+WITH pts AS (
+  SELECT created_at, (payload->>'latency_ms')::numeric AS latency_ms
+  FROM public.test_run_events
+  WHERE run_id = cast(${run_id} AS uuid)
+    AND payload ? 'latency_ms'
+    AND created_at BETWEEN ${__from:date} AND ${__to:date}
 )
-returns table(
-  id bigint,
-  run_id uuid,
-  kind text,
-  payload jsonb,
-  created_at timestamptz
+SELECT
+  date_trunc('minute', created_at) AS time,
+  percentile_cont(0.50) WITHIN GROUP (ORDER BY latency_ms) AS p50,
+  percentile_cont(0.95) WITHIN GROUP (ORDER BY latency_ms) AS p95,
+  percentile_cont(0.99) WITHIN GROUP (ORDER BY latency_ms) AS p99
+FROM pts
+GROUP BY 1
+ORDER BY 1;
+```
+
+**4) Max gap между событиями (сек):**
+
+```sql
+WITH seq AS (
+  SELECT created_at,
+         lag(created_at) OVER (ORDER BY created_at) AS prev_at
+  FROM public.test_run_events
+  WHERE run_id = cast(${run_id} AS uuid)
+    AND created_at BETWEEN ${__from:date} AND ${__to:date}
 )
-language sql
-stable
-as $$
-  select e.id, e.run_id, e.kind, e.payload, e.created_at
-  from public.test_run_events e
-  where e.run_id = p_run_id
-    and (p_since is null or e.created_at >= p_since)
-    and (p_from_id is null or e.id < p_from_id)
-  order by e.created_at desc, e.id desc
-  limit case when p_limit is null or p_limit < 1 then 200 else p_limit end
-$$;
+SELECT max(extract(epoch FROM (created_at - prev_at)))::int AS max_gap_sec
+FROM seq;
 ```
 
-**RLS/EXECUTE:**
+**5) Быстрая сводка по прогонам (матвьюха):**
 
 ```sql
-revoke all on function public.test_run_events_page(uuid,timestamptz,bigint,integer) from public;
-grant execute on function public.test_run_events_page(uuid,timestamptz,bigint,integer)
-  to authenticated, service_role;
+SELECT *
+FROM public.mv_test_run_summary
+ORDER BY coalesce(ended_at, started_at) DESC
+LIMIT 50;
 ```
 
-### Остальные функции (как было)
-
-* `test_run_start(...) → test_runs`
-* `test_run_update(...) → test_runs`
-* `test_run_dequeue() → test_runs` (SECURITY DEFINER)
-* `test_run_abort_if_running(arch_id uuid) → test_runs` (SECURITY DEFINER)
-* `test_run_finish(p_run_id uuid) → void`
-* `test_run_sample_add(...) → void` (SECURITY DEFINER)
-* `test_result_put(...) → uuid`
-* `test_seed_slo_run(arch_id uuid, project_id uuid default null) → uuid`
-* `test_status_can_transition(old,new) → boolean` (IMMUTABLE)
-
 ---
 
-## Realtime (Logical Replication)
+## Быстрые health-checks
 
-* Публикация: `supabase_realtime`
-* Включён режим публикации **через родителя**: `pubviaroot = true`
-* В публикации — `public.test_run_events` (родитель). Дети наследуют публикацию через `pubviaroot`.
-* `test_run_events_old` удалён/исключён из публикации.
-
----
-
-## RLS (актуально)
-
-На **родителе** и **на всех партициях** `test_run_events`:
+**1) Партиции и размеры:**
 
 ```sql
-alter table public.test_run_events enable row level security;
-
--- читать событие только если пользователь может читать соответствующий run
-create policy if not exists "tre.select_if_can_read"
-on public.test_run_events
-for select
-using ( public.can_read_run(run_id) );
-
--- вставлять события — только владелец run (через связь на создателя)
-create policy if not exists "tre.insert_if_owner"
-on public.test_run_events
-for insert
-with check ( exists (
-  select 1
-  from public.test_runs tr
-  where tr.id = test_run_events.run_id
-    and tr.created_by = auth.uid()
-));
+SELECT c.relname AS child, pg_size_pretty(pg_total_relation_size(c.oid)) AS size
+FROM pg_inherits i
+JOIN pg_class p ON p.oid=i.inhparent
+JOIN pg_class c ON c.oid=i.inhrelid
+JOIN pg_namespace n ON n.oid=c.relnamespace
+WHERE n.nspname='public' AND p.relname='test_run_events'
+ORDER BY 1;
 ```
 
-> Политики продублированы на детей; названия могут быть `tre_v2.*` — по факту эквивалентны.
-
----
-
-## Эксплуатационные заметки
-
-* **Чтение ленты:** используем RPC `test_run_events_page()` с keyset-курсорoм `p_from_id` и фильтром по `p_since`. Запрос бьёт в детские индексы `(run_id, created_at DESC) INCLUDE (id, kind)`.
-* **Матвьюха:** `mv_test_run_summary` имеет уникальный индекс и зафрешена; `behind_seconds = 0` (по последним чекам).
-* **Realtime:** в публикации присутствует **родитель**, `pubviaroot=true` — новые детские партиции не требуют ручного добавления в публикацию.
-* **Легаси:** `test_run_events_old` — оставить до полной уверенности (или дропнуть), в Realtime не участвует.
-
----
-
-## Быстрые SQL-чекеры
-
-**Индексы на детях:**
+**2) Индексы на каждом ребёнке (булевы флаги):**
 
 ```sql
-select
-  c.relname as child,
-  bool_or(i.indexdef ilike '%(run_id, created_at desc)%include (id, kind)%') as has_run_created,
-  bool_or(i.indexdef ilike '%unique% (run_id, external_id)%where (external_id is not null)%') as has_unique_ext
-from pg_inherits inh
-join pg_class p on p.oid = inh.inhparent and p.relname = 'test_run_events'
-join pg_class c on c.oid = inh.inhrelid
-join pg_namespace n on n.oid = c.relnamespace and n.nspname = 'public'
-left join pg_indexes i on i.schemaname='public' and i.tablename=c.relname
-group by c.relname
-order by c.relname;
+WITH kids AS (
+  SELECT c.oid, c.relname AS child
+  FROM pg_inherits i
+  JOIN pg_class p ON p.oid=i.inhparent
+  JOIN pg_class c ON c.oid=i.inhrelid
+  JOIN pg_namespace n ON n.oid=c.relnamespace
+  WHERE n.nspname='public' AND p.relname='test_run_events'
+)
+SELECT
+  k.child,
+  EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname='public' AND tablename=k.child
+      AND indexdef ILIKE '%(run_id, created_at DESC)%INCLUDE (id, kind)%'
+  ) AS has_run_created,
+  EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname='public' AND tablename=k.child
+      AND indexdef ILIKE '%UNIQUE% (run_id, external_id)%WHERE (external_id IS NOT NULL)%'
+  ) AS has_unique_ext
+FROM kids k
+ORDER BY 1;
 ```
 
-**План «последние 3 события по run»:**
+**3) Матвьюха свежесть и индекс:**
 
 ```sql
-explain analyze
-select id, kind, payload, created_at
-from public.test_run_events
-where run_id = '<run-uuid>'::uuid
-order by created_at desc, id desc
-limit 3;
+SELECT
+  (SELECT COUNT(*) FROM public.mv_test_run_summary) AS mv_rows,
+  EXISTS (
+    SELECT 1 FROM pg_indexes
+    WHERE schemaname='public'
+      AND tablename='mv_test_run_summary'
+      AND indexname='ux_mv_test_run_summary_run'
+  ) AS has_unique_idx,
+  (SELECT max(created_at) FROM public.test_run_events) AS events_last_event_at,
+  (SELECT max(last_event_at) FROM public.mv_test_run_summary) AS mv_last_event_at;
 ```
 
-**Свежесть саммари:**
+**4) «Боевой» план событий (должен резаться по партициям, бить индекс):**
 
 ```sql
-select
-  (select max(created_at) from public.test_run_events where run_id = $1)  as events_last,
-  (select last_event_at from public.mv_test_run_summary where run_id = $1) as mv_last,
-  extract(epoch from (coalesce(events_last, now()) - coalesce(mv_last, timestamptz 'epoch')))::int as behind_sec;
+EXPLAIN ANALYZE
+SELECT id, kind, payload, created_at
+FROM public.test_run_events
+WHERE run_id = '<run-uuid>'::uuid
+  AND created_at >= (now() - interval '7 days')
+ORDER BY created_at DESC, id DESC
+LIMIT 3;
 ```
 
 ---
 
-## Enums (напоминание)
+## Чейнджлог (что добавили сверх исходного дампа)
 
-* `public.test_mode` — `"AI" | "Cloud" | "Hybrid"`
-* `public.test_layer` — `"Technical" | "Application" | "Business"`
-* `public.test_status` — `"queued" | "running" | "paused" | "stopped" | "failed" | "completed" | "aborted"`
-* `public.compare_op` — `<=, >=, =, <, >`
-* `public.agg_kind` — `p50, p90, p95, p99, avg, sum, count`
-* `public.artifact_kind` — `report, trace, log, screenshot, csv, json, har`
+* Партиционирование `test_run_events` по месяцам + DEFAULT-партиция.
+* Индексы на каждом ребёнке: `(run_id, created_at DESC) INCLUDE (id, kind)`, `UNIQUE(run_id, external_id) WHERE external_id IS NOT NULL`, (опц.) уникальность `payload->>'event_id'`.
+* Единая устойчивaя RPC `test_run_events_page(...)` для seek-пагинации (без `$1` в теле).
+* Матвьюха `mv_test_run_summary` + уникальный индекс → `REFRESH CONCURRENTLY`.
+* Realtime публикация переведена на родителя `test_run_events` с `pubviaroot=true`.
+* RLS на события: `tre.select_if_can_read`, `tre.insert_if_owner` (и `tre_v2.*` на детях).
+* DO-блоки: автосоздание партиции будущего месяца, и ретеншн старше N месяцев.
+* Набор health-чеков и Grafana-запросы.
 
 ---
 
-### Чейнджлог vs предыдущей версии справки (кратко)
-
-* `test_run_events` переведена на **месячные партиции** + `DEFAULT`-партиция.
-* На **каждом ребёнке** созданы индексы `(run_id, created_at DESC) INCLUDE (id, kind)` и уникальный `(run_id, external_id) WHERE external_id IS NOT NULL`.
-* **RPC** для ленты событий унифицирован до сигнатуры `(uuid, timestamptz, bigint, int)`.
-* `mv_test_run_summary` — добавлен **уникальный индекс** и функция `refresh_mv_test_run_summary()`.
-* Realtime: в публикации — **родитель**, `pubviaroot=true`.
+если что-то ещё вписать/переименовать — говори пункт/раздел, я доточu прямо сейчас.
