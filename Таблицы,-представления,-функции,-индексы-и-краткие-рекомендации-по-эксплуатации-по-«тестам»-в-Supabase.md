@@ -15,8 +15,9 @@
 * `started_at timestamptz null`, `ended_at timestamptz null`
 * `progress_pct numeric null`
 * Бюджет/стоимость: `cost_budget_usd`, `cost_actual_usd`, `delta_revenue_usd`
-  **Связи (FK):** `fk_test_runs_arch` → `architectures(id)`, `test_runs_profile_id_fkey` → `test_profiles(id)`
-  **Индексы:** PK по `id` + частичные/доп. индексы по реальным запросам (см. представления ниже).
+
+**Связи (FK):** `fk_test_runs_arch` → `architectures(id)`, `test_runs_profile_id_fkey` → `test_profiles(id)`
+**Индексы:** PK по `id` + частичные/доп. индексы под реальные запросы (см. представления ниже).
 
 ---
 
@@ -24,7 +25,7 @@
 
 **Назначение:** журнал событий прогона (то, что стримится в UI).
 **Схема:** родитель `public.test_run_events` с RANGE-партиционированием по `created_at`.
-**Дети (пример текущего набора):**
+**Дети (актуальный набор):**
 
 * `test_run_events_v2_2025_08`
 * `test_run_events_v2_2025_09`
@@ -42,7 +43,7 @@
 * `kind text`
 * `payload jsonb`
 * `created_at timestamptz`
-* `external_id text null` (для идемпотентного ingestion)
+* `external_id text null` — для идемпотентного ingestion
 
 **Ключевые индексы (на каждом ребёнке):**
 
@@ -64,7 +65,7 @@
   WHERE payload ? 'event_id';
   ```
 
-> **План/использование:** запрос `WHERE run_id = $1 ORDER BY created_at DESC, id DESC LIMIT N` режется до нужных партиций по констрейнтам и бьёт по индексу.
+> **Использование:** запрос `WHERE run_id = $1 ORDER BY created_at DESC, id DESC LIMIT N` режется до нужных партиций по констрейнтам и бьёт по индексу.
 
 ---
 
@@ -159,7 +160,7 @@
 
 * `v_test_runs_current_or_last` — один ряд на архитектуру: активный (`running|queued`) либо последний, поля `rn=1`.
 * `v_test_runs_enriched` — `test_runs` + `architectures.name/type` + `test_profiles.name`.
-* `v_test_runs_summary_by_arch_layer` — агрегации по статуса/слою/архитектуре.
+* `v_test_runs_summary_by_arch_layer` — агрегации по статусам/слою/архитектуре.
 * `v_test_run_overview` — длительность прогона, кол-во целей (узлы/связи), флаг конфликтов архитектуры.
 * `v_test_run_summary` — `targets / passed / failed / no_data` из `v_test_targets_eval`.
 * `v_test_targets_eval` — нормализация `rule/observed` → `agg/op/goal/value/points/pass`.
@@ -167,7 +168,7 @@
 * `v_test_target_overview` — число целей на `run_id` по видам.
 * `v_test_targets_detailed` — детализированное представление целей (имена компонентов/связей и т.д.).
 
-> Полные DDL этих вьюх у тебя уже выгружены (из дампа), мы на них опирались.
+> Полные DDL вьюх уже выгружены, мы на них опираемся.
 
 ---
 
@@ -199,61 +200,52 @@ CREATE UNIQUE INDEX IF NOT EXISTS ux_mv_test_run_summary_run
   ON public.mv_test_run_summary(run_id);
 ```
 
-**Обновление:**
-`REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_test_run_summary;`
+**Обновление:** `REFRESH MATERIALIZED VIEW CONCURRENTLY public.mv_test_run_summary;`
 
 ---
 
-### RPC/функции
+### RPC / функции
 
 * `test_run_start(p_architecture_id uuid, p_profile_id uuid DEFAULT null, p_mode text DEFAULT null, p_layer text DEFAULT null, p_scope jsonb DEFAULT '{}'::jsonb, p_config jsonb DEFAULT '{}'::jsonb) RETURNS test_runs` — создать run, `started_at=now()`.
-
 * `test_run_update(p_run_id uuid, p_status test_status DEFAULT null, p_progress numeric DEFAULT null, p_metrics jsonb DEFAULT null, p_mark_finished boolean DEFAULT false) RETURNS test_runs` — атомарные обновления статуса/прогресса/метрик, корректное завершение.
-
 * `test_run_dequeue() RETURNS test_runs` (SECURITY DEFINER) — снять самый старый `queued` → `running` (SKIP LOCKED).
-
 * `test_run_abort_if_running(p_architecture_id uuid) RETURNS test_runs` (SECURITY DEFINER) — отменить активный `running|queued` у архитектуры, с `ended_at`.
-
 * `test_run_finish(p_run_id uuid) RETURNS void` — поставить `ended_at=now()`.
-
 * `test_run_sample_add(p_run_id uuid, p_key text, p_value numeric, p_ts timestamptz default now()) RETURNS void` (SECURITY DEFINER) — добавить сэмпл в `test_run_samples`.
-
 * `test_result_put(p_run_id uuid, p_ref_id uuid, p_kind text, p_metric text, p_rule jsonb, p_observed jsonb, p_pass boolean, p_period tstzrange default null) RETURNS uuid` — вставить результат, вернуть `id`.
-
 * `test_seed_slo_run(p_architecture_id uuid, p_project_id uuid default null) RETURNS uuid` — автосоздание run + целей SLO из компонентов/связей.
-
 * `test_status_can_transition(old test_status, new test_status) RETURNS boolean` (IMMUTABLE) — допустимые переходы статусов.
 
-* **RPC-пагинация событий** (устойчиво, одна сигнатура):
+**RPC-пагинация событий (устойчиво, одна сигнатура):**
 
-  ```sql
-  CREATE OR REPLACE FUNCTION public.test_run_events_page(
-    p_run_id uuid,
-    p_after_created_at timestamptz DEFAULT NULL,
-    p_after_id bigint DEFAULT NULL,
-    p_limit int DEFAULT 200
-  )
-  RETURNS TABLE (
-    id bigint,
-    run_id uuid,
-    kind text,
-    payload jsonb,
-    created_at timestamptz
-  )
-  LANGUAGE sql
-  STABLE
-  AS $$
-    SELECT e.id, e.run_id, e.kind, e.payload, e.created_at
-    FROM public.test_run_events e
-    WHERE e.run_id = p_run_id
-      AND (
-        p_after_created_at IS NULL
-        OR (e.created_at, e.id) < (p_after_created_at, p_after_id)
-      )
-    ORDER BY e.created_at DESC, e.id DESC
-    LIMIT CASE WHEN p_limit IS NULL OR p_limit < 1 THEN 200 ELSE p_limit END
-  $$;
-  ```
+```sql
+CREATE OR REPLACE FUNCTION public.test_run_events_page(
+  p_run_id uuid,
+  p_after_created_at timestamptz DEFAULT NULL,
+  p_after_id bigint DEFAULT NULL,
+  p_limit int DEFAULT 200
+)
+RETURNS TABLE (
+  id bigint,
+  run_id uuid,
+  kind text,
+  payload jsonb,
+  created_at timestamptz
+)
+LANGUAGE sql
+STABLE
+AS $$
+  SELECT e.id, e.run_id, e.kind, e.payload, e.created_at
+  FROM public.test_run_events e
+  WHERE e.run_id = p_run_id
+    AND (
+      p_after_created_at IS NULL
+      OR (e.created_at, e.id) < (p_after_created_at, p_after_id)
+    )
+  ORDER BY e.created_at DESC, e.id DESC
+  LIMIT CASE WHEN p_limit IS NULL OR p_limit < 1 THEN 200 ELSE p_limit END
+$$;
+```
 
 **Права на RPC:**
 
@@ -263,11 +255,31 @@ GRANT EXECUTE ON FUNCTION public.test_run_events_page(uuid,timestamptz,bigint,in
   TO authenticated, service_role;
 ```
 
+**Клиентское использование (Supabase JS):**
+
+```ts
+// первая страница (последние N)
+await supabase.rpc('test_run_events_page', {
+  p_run_id: runId,
+  p_limit: 200,
+});
+
+// следующая страница (keyset, передаём курсор последней строки)
+await supabase.rpc('test_run_events_page', {
+  p_run_id: runId,
+  p_after_created_at: last.created_at, // ISO string от supabase
+  p_after_id: last.id,
+  p_limit: 200,
+});
+```
+
+> Важно: PostgREST чувствителен к **имёнам и порядку параметров** в schema cache. Мы унифицировали сигнатуру и в коде всегда передаём **именованные аргументы** как выше.
+
 ---
 
 ### RLS и привилегии
 
-**На `test_run_events` (родитель, наследуется детьми):**
+**На `test_run_events` (родитель, политики наследуются детьми):**
 
 ```sql
 ALTER TABLE public.test_run_events ENABLE ROW LEVEL SECURITY;
@@ -294,9 +306,9 @@ WITH CHECK (
 );
 ```
 
-> Если дети не наследуют политики (зависит от DDL) — продублированы эквивалентные `tre_v2.*` на каждом ребёнке. В текущем состоянии у тебя **есть** `tre_v2.insert_if_owner` и `tre_v2.select_if_can_read` на детях.
+> Если дети не наследуют политики в твоём DDL — дублируем эквивалентные `tre_v2.*` на каждом ребёнке (у тебя они уже есть).
 
-**На `test_runs`** — политики владения (select/insert/update/delete только владельцу архитектуры); оставляем как у тебя.
+**На `test_runs`** — политики владения (select/insert/update/delete только владельцу архитектуры) — оставляем как у тебя.
 
 ---
 
@@ -305,8 +317,8 @@ WITH CHECK (
 Публикация: `supabase_realtime`
 
 * Родитель `test_run_events` добавлен в публикацию.
-* Включено **`publish_via_partition_root = true`** (см. твой чек: `pubviaroot: true`) — дети охватываются через родителя.
-* В публикации также `test_runs` (и др., как у тебя).
+* Включено **`publish_via_partition_root = true`** — дети охватываются через родителя.
+* В публикации также `test_runs` (как у тебя).
 
 Проверка:
 
@@ -319,9 +331,9 @@ WHERE pubname = 'supabase_realtime';
 
 ---
 
-## Производительность / операции
+### Производительность / операции
 
-### Индексы (итоговые, ключевые)
+#### Индексы (итоговые, ключевые)
 
 * **События:** на *каждом ребёнке* `test_run_events_*`:
 
@@ -333,7 +345,7 @@ WHERE pubname = 'supabase_realtime';
   ```
 * **Матвьюха:** `ux_mv_test_run_summary_run (run_id)` — уникальный, под `REFRESH CONCURRENTLY`.
 
-**Проверка здоровья индексов по детям (булевы флаги):** у тебя сейчас **true/true** на всех детях.
+> Состояние индексов на детях сейчас — **ОК** (оба флага true на всех).
 
 ---
 
@@ -372,7 +384,7 @@ END $$;
 ```sql
 DO $$
 DECLARE
-  keep_months int := 6; -- менять по политике хранения
+  keep_months int := 6; -- политика хранения
   cutoff date := date_trunc('month', current_date) - (keep_months || ' months')::interval;
   r record;
 BEGIN
@@ -527,7 +539,7 @@ SELECT
   (SELECT max(last_event_at) FROM public.mv_test_run_summary) AS mv_last_event_at;
 ```
 
-**4) «Боевой» план событий (должен резаться по партициям, бить индекс):**
+**4) «Боевой» план (должен резаться и брать индекс):**
 
 ```sql
 EXPLAIN ANALYZE
@@ -541,17 +553,48 @@ LIMIT 3;
 
 ---
 
+## Enums (перечисления)
+
+* `public.test_mode` — `"AI" | "Cloud" | "Hybrid"`
+* `public.test_layer` — `"Technical" | "Application" | "Business"`
+* `public.test_status` — `"queued" | "running" | "paused" | "stopped" | "failed" | "completed" | "aborted"`
+* `public.compare_op` — `<=, >=, =, <, >`
+* `public.agg_kind` — `p50, p90, p95, p99, avg, sum, count`
+* `public.artifact_kind` — `report, trace, log, screenshot, csv, json, har`
+
+---
+
+## UI / API (что подключено в коде)
+
+* `useRunEvents(runId)` — первая порция через `test_run_events_page`, дальше realtime + watchdog (при стагнации — догрузка по RPC).
+* `normalizeRunMetrics.ts` — нормализация метрик симуляции → KPI (`latency_ms.{p50,p95,p99}`, `error_rate`, `throughput`, `status`).
+* `resultsLayoutPresets.ts` — пресеты вкладок/карт/графиков по стратегии (smoke/regression/slo/perf/...).
+* `/api/ai/simulate` — «длинный» фоновый прогресс (батчами), события с HMAC, финальный `completed` + метрики.
+* `/api/test-runs/events` — приём батча событий (с верификацией HMAC).
+* `/api/test-runs/update` — единая точка смены статуса/прогресса/метрик (`x-cron-secret` для server-side).
+
+---
+
+## Траблшут по RPC и Realtime
+
+* **404 `Could not find function ... in the schema cache`** — у PostgREST кеш сигнатур. Мы привели функцию к устойчивой сигнатуре и в клиенте зовём её ИМЕНОВАННЫМИ аргументами (`p_run_id`, `p_after_created_at`, `p_after_id`, `p_limit`). После пересоздания функции ― ок.
+* **500 `returned record type does not match ...`** — возникает, если `RETURNS TABLE` не совпадает с SELECT. Исправлено приведением колоночного состава/порядка.
+* **Realtime по партициям** — включен `pubviaroot=true`, таблица-родитель в публикации. Проверка — см. health-чек.
+
+---
+
 ## Чейнджлог (что добавили сверх исходного дампа)
 
 * Партиционирование `test_run_events` по месяцам + DEFAULT-партиция.
 * Индексы на каждом ребёнке: `(run_id, created_at DESC) INCLUDE (id, kind)`, `UNIQUE(run_id, external_id) WHERE external_id IS NOT NULL`, (опц.) уникальность `payload->>'event_id'`.
-* Единая устойчивaя RPC `test_run_events_page(...)` для seek-пагинации (без `$1` в теле).
+* Единая устойчивая RPC `test_run_events_page(...)` для seek-пагинации (без `$1` в теле) + права.
 * Матвьюха `mv_test_run_summary` + уникальный индекс → `REFRESH CONCURRENTLY`.
-* Realtime публикация переведена на родителя `test_run_events` с `pubviaroot=true`.
-* RLS на события: `tre.select_if_can_read`, `tre.insert_if_owner` (и `tre_v2.*` на детях).
-* DO-блоки: автосоздание партиции будущего месяца, и ретеншн старше N месяцев.
-* Набор health-чеков и Grafana-запросы.
+* Realtime публикация через родителя `test_run_events` (`pubviaroot=true`).
+* RLS на события: `tre.select_if_can_read`, `tre.insert_if_owner` (и `tre_v2.*` на детях при необходимости).
+* DO-блоки: автосоздание партиции будущего месяца и ретеншн старше N месяцев.
+* Health-чек запросы и Grafana-квери.
+* Обновлённый `/api/ai/simulate`: прогресс батчами, события с HMAC, финал не «мгновенный».
 
 ---
 
-если что-то ещё вписать/переименовать — говори пункт/раздел, я доточu прямо сейчас.
+если нужно — добавлю «миграцию одним файлом» поверх этого описания (DDL всех индексов/функций/политик/публикации).
