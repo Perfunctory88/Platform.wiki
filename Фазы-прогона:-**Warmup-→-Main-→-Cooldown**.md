@@ -1,12 +1,10 @@
-Этот документ описывает, **зачем** нужны фазы, **как** они реализованы в нашем стеке (frontend → backend → runner), **какие сценарии** поддерживаются, и **как** они визуализируются на графиках.
-
----
+# Фазы прогонов: зачем, где задаются, как исполняются и как визуализируются
 
 ## Зачем это нужно
 
-* **Warmup** (прогрев): вывести систему и кэш/ДБ-пулы на рабочий режим, не смешивая холодные значения с метриками.
-* **Main** (основная нагрузка): фазa, метрики которой сравниваются между прогонами (SLO/SLA, регрессии).
-* **Cooldown** (охлаждение / drain): мягкое завершение — прекращаем подачу новых запросов, даём **N** секунд системе «додышать» и слить очереди, фиксируем хвост ошибок/латентности.
+* **Warmup (прогрев):** вывести сервис/кэш/пулы на рабочий режим, исключить холодные замеры.
+* **Main (основная нагрузка):** окно для сравнения прогонов (SLO/SLA, регрессии).
+* **Cooldown (охлаждение/drain):** мягкий финиш — прекращаем новые запросы, ждём слив хвоста и фиксируем «послевкусие» ошибок/латентности.
 
 ---
 
@@ -14,39 +12,54 @@
 
 ### UI (TestParamsPanel)
 
-* Флажки:
+* Флаги:
 
-  * `duration_enabled` (включение общей длительности),
-  * `phases_enabled.warmup`,
-  * `phases_enabled.cooldown`.
-* Числа:
+  * `duration_enabled`
+  * `phases_enabled.warmup`
+  * `phases_enabled.cooldown`
+* Значения (секунды):
 
-  * `duration_s`, `phases.warmup_s`, `phases.cooldown_s`.
-* Валидация: если `duration_enabled` — **`warmup_s + cooldown_s < duration_s`**.
-* Авто-таймеры:
+  * `duration_s`, `phases.warmup_s`, `phases.cooldown_s`
+* Валидация (если `duration_enabled`):
+  **`warmup_s + cooldown_s < duration_s`**
+* Авто-таймеры (поведение UI):
 
-  * Если `duration_enabled && cooldown_s > 0`: автозапуск **drain** в момент `t0 + (duration_s - cooldown_s)`.
-  * Если `duration_enabled && cooldown_s = 0`: авто-стоп **immediate** в момент `t0 + duration_s`.
-  * Ручной **End** всегда может отправить `stop(immediate|drain, cooldown_s?)`.
+  * `duration_enabled && cooldown_s > 0` → в момент `t0 + (duration_s - cooldown_s)` → `stop(drain, cooldown_s)`
+  * `duration_enabled && cooldown_s = 0` → в момент `t0 + duration_s` → `stop(immediate)`
+  * Ручной **End** всегда может отправить `stop(immediate|drain, cooldown_s?)`
 
 ### API: `/api/test-runs/start`
 
-* Бэкенд принимает фазы **толерантно** (флаги + секунды) и нормализует:
+Бэкенд принимает толерантный формат (флаги + секунды) и нормализует:
 
-  * `phases.enable_duration: boolean`
-  * `phases.{warmup_s, cooldown_s, duration_s|null}`
-* Строит план в **миллисекундах** и кладёт в конфиг:
-
-  ```json
-  config.__meta.phase_plan = {
-    warmupMs,        // warmup_s * 1000
-    mainMs,          // (duration_s - warmup_s - cooldown_s) * 1000 (или null)
-    cooldownMs       // cooldown_s * 1000
+```json
+{
+  "config": {
+    "duration_enabled": true,
+    "phases_enabled": { "warmup": true, "cooldown": true },
+    "phases": { "warmup_s": 10, "cooldown_s": 5, "duration_s": 40 },
+    "traffic": { "rps_target": 120 },
+    "time": { "step": "1s" }
   }
-  ```
-* Чистит «летучую» мету прошлых прогонов и фиксирует единственный источник трафика:
+}
+```
 
-  * `config.traffic.rps_target` (любые `arrivals.rps` игнорируются).
+При старте бэкенд кладёт план в конфиг в миллисекундах:
+
+```json
+"config": {
+  "...": "...",
+  "__meta": {
+    "phase_plan": {
+      "warmupMs": 10000,
+      "mainMs": 25000,     // duration - warmup - cooldown, либо null
+      "cooldownMs": 5000
+    }
+  }
+}
+```
+
+И фиксирует единственный источник трафика: `config.traffic.rps_target` (старые `arrivals.*` игнорируются/чистятся).
 
 ---
 
@@ -54,33 +67,31 @@
 
 ### Backend
 
-* При апдейтах от раннера `/api/test-runs/update`:
+* На апдейтах раннера (`/api/test-runs/update`) по наступлении границ:
 
-  * Если наступил конец `main` (или истёк `cooldown_until`) — в ответе возвращает
+  * Конец `main` (или истёк `cooldown_until`) → отдаёт в ответе:
 
     ```json
     { "control": { "stop": true } }
     ```
+  * Раннер обязан завершить и отправить финальный `status: "stopped"` (или `failed/aborted` по контексту).
+* `/api/test-runs/stop` (ручной/авто):
 
-    Раннер обязан прекратить «running» и отправить финальный `status:'stopped'`.
-* При `stop(mode)` (ручной/авто):
-
-  * **immediate**: сразу отдаст `control.stop=true` на ближайшем апдейте.
-  * **drain**: проставит `config.__meta.draining_started_at` и `config.__meta.cooldown_until = now + cooldown_s`, пока время не истечёт — апдейты принимаются, затем вернёт `stop:true`.
-
-> Глобально запрещены параллельные активные прогоны для проекта/владельца.
+  * **immediate:** ближайший апдейт получает `control.stop=true`.
+  * **drain:** проставляет `config.__meta.draining_started_at` и
+    `config.__meta.cooldown_until = now + cooldown_s`; до `cooldown_until` апдейты принимаются, после — `control.stop:true`.
+* Глобальная защита: **один активный прогон** на архитектуру/владельца.
 
 ### Runner (`/api/ai/simulate`)
 
-* Шаг тиков берётся из **`config.time.step`** (если есть) — это выравнивает все точки **по сетке UI**. Фолбэк — `1s`.
-* На каждом тике постит KPI и хвосты `timeseries_append` (p50/p95/p99/error_rate/throughput/target_rps).
-* Уважает стопы:
+* Шаг тиков берётся из `config.time.step` (фолбэк `1s`) — все точки **grid-aligned** под UI.
+* На каждом тике постит KPI и хвосты `timeseries_append` (`throughput`, `p50/p95/p99`, `error_rate`, `target_rps`).
+* Останавливается, если:
 
-  * **HTTP 204/410** на `/update`,
-  * `json.control.stop === true`,
-  * наступление `cooldown_until` (читает из БД каждые несколько итераций).
-* На выходе шлёт финальный `{status:'stopped'}`.
-* (Опционально) может постить фазу в поток:
+  * HTTP `204/410` от `/update`, или
+  * `json.control.stop === true`, или
+  * наступило `__meta.cooldown_until` (переодически перечитывает из БД).
+* Может (необязательно) постить фазу:
 
   ```json
   "timeseries_append": {
@@ -88,245 +99,171 @@
   }
   ```
 
-  Это **не обязательно**, потому что фронт умеет красить зоны по плану из `__meta.phase_plan`.
-
 ---
 
-## Визуализация на графиках
+## Визуализация на графиках (Recharts)
 
-### Откуда берутся зоны
+### Источники зон (приоритет)
 
-Фронт строит **PhaseSpans** в таком порядке приоритета:
-
-1. **План** из `run.config.__meta.phase_plan` (или совместимых полей `meta.phase_plan`, `run.plan.phases`) + `run.started_at`.
-2. Фолбэк — из `timeseries.phase` (если раннер постит).
-3. Финальный фолбэк — одна зона **Main** от первой до последней точки.
+1. **План** из `run.config.__meta.phase_plan` (+ `run.started_at`).
+   Поддерживаем совместимые поля: `meta.phasePlan`, `run.plan.phases`.
+2. Фолбэк — потоковая серия `timeseries.phase`.
+3. Финальный фолбэк — одна зона **Main** от первой до последней точки данных.
 
 ### Как красим
 
-* Компонент: `PhaseBands` (Recharts `ReferenceArea`).
-* Цвета (темы по умолчанию):
+* Компонент: `PhaseBands` (`<ReferenceArea/>`).
+* Цвета по умолчанию:
 
-  * **Warmup** — бордово-красный,
+  * **Warmup** — красный,
   * **Main** — зелёный,
   * **Cooldown** — синий.
-* Легенда и тултип:
-
-  * Легенда показывается автоматически, если есть хотя бы один span.
-  * Тултип дополняется подписью фазы (если курсор в зоне).
+* Прозрачность `~0.12–0.18`, зоны рендерятся **за** линиями.
+* Последнюю границу расширяем на `+1ms`, чтобы заливка не «обрывалась».
 
 ### Синхронизация чартов
 
-* Все мини-линии получают `syncId = runId`. Курсор/масштаб синхронны между виджетами.
+* Все мини-чарты одного прогона получают общий `syncId` (обычно `runId` или `'results-sync'`), курсор и зум синхронны.
+* Контейнеры графиков всегда с фиксированной высотой (например, `h-[220px]`) — иначе Recharts вернёт пустой SVG.
+
+### Domain и скелет
+
+* В терминале используем фиксированный X-домен по фазам/плану; в live — правая граница может расширяться.
+* Если данных 0 → строим «скелет» из двух точек `{t:x1},{t:x2}` по фазам/домену/текущему времени.
+* Если данных 1 → добавляем «техническую» вторую точку `t+1`.
+* Безопасные домены: при NaN → `['dataMin','dataMax']` (и Y: `[0,1]` фолбэк).
+
+### Нормализация рядов
+
+* Перед рендером: `expandMetricSeries → dedupeKeys → normalizeAndCap(series, 1200, true)`; cap ≤ **1200** точек/ключ.
+* Алиасы в чарте:
+
+  * `throughput ↔ throughput_rps|rps`
+  * `target_rps ↔ rps_target|target`
+  * `p50_ms ↔ p50`, `p95_ms ↔ p95`, `p99_ms ↔ p99`
+  * `error_rate ↔ err_rate|errors_rate`
 
 ---
 
 ## Сценарии
 
-### Обозначения
+Обозначения:
+`t0` — фактическое `run.started_at`; `duration_s`, `warmup_s`, `cooldown_s` — из UI;
+**immediate** — мгновенный стоп; **drain** — мягкий стоп на `cooldown_s`.
 
-* `t0` — фактическое `run.started_at`.
-* `duration_s`, `warmup_s`, `cooldown_s` — значения из UI.
-* **immediate** — мгновенный стоп (без drain).
-* **drain** — мягкое завершение: новых запросов нет, ждём `cooldown_s`.
-* Backend отдаёт «команду к остановке» как `{"control":{"stop":true}}` в ответ на **следующий** `/api/test-runs/update`.
+### 0) Валидация на старте (для Duration ON)
 
----
+* Если `duration_s ≤ warmup_s + cooldown_s` → **400** на `/start`.
+* Выключенные warmup/cooldown трактуем как `0`.
+* Бэкенд кладёт `config.__meta.phase_plan = { warmupMs, mainMs, cooldownMs }`.
 
-0. Валидация на старте (общая для сценариев с Duration ON)
+### 1) Duration=40, warmup=0, cooldown=0
 
-* Если `duration_enabled` и `duration_s < warmup_s + cooldown_s` → **400** на `/start`.
-* Принимаем флаги: выключенный warmup/cooldown приравнивается к `0`.
-* Backend кладёт план в `config.__meta.phase_plan = { warmupMs, mainMs, cooldownMs }`.
+* UI: авто-таймер на `t0+40` → `stop(immediate)`.
+* Backend: ближайший апдейт вернёт `control.stop:true`.
+* Runner: завершает, шлёт финальный `stopped`.
+* Графики: одна зелёная зона **Main** 40s.
 
----
+### 2) Duration=40, warmup=10, cooldown=0
 
-1. Фиксированная длительность **без warmup и cooldown**
+* Авто-таймер на `t0+40` → `immediate`.
+* Графики: **Warmup** 10s (красн.), **Main** 30s (зел.).
 
-```
-duration=40, warmup=0, cooldown=0
-[ Main (40s) ]
-t0 --------------------------- t0+40
-```
+### 3) Duration=40, warmup=0, cooldown=5
 
-* UI: авто-таймер ставится на `t0 + 40` → вызывает `stop(mode:'immediate')`.
-* Backend: на следующем апдейте вернёт `control.stop:true`.
-* Runner: получает `stop`, шлёт финальный `status:'stopped'`.
-* Графики: одна зелёная зона **Main** на всём окне.
+* Авто-таймер на `t0+35` → `stop(drain, 5)`.
+* Backend: `__meta.draining_started_at`, `__meta.cooldown_until=t0+40`; после — `control.stop:true`.
+* Графики: **Main** 35s, затем **Cooldown** 5s (син.).
 
----
+### 4) Duration=40, warmup=10, cooldown=5
 
-2. Фиксированная длительность **с warmup, без cooldown**
+* Авто-таймер на `t0+35` → `drain(5)`. Три зоны.
 
-```
-duration=40, warmup=10, cooldown=0
-[ Warmup (10s) ][ Main (30s) ]
-t0 ----------- t0+10 ------------------- t0+40
-```
+### 5) Duration OFF, End → immediate
 
-* UI: авто-таймер ставится на `t0 + 40` → `stop(immediate)`.
-* Backend: `control.stop:true` на ближайшем апдейте.
-* Runner: завершает сразу после команды.
-* Графики: бордовый **Warmup** 10s, зелёный **Main** 30s.
+* Мгновенное завершение, только **Main** до клика.
 
----
+### 6) Duration OFF, End → drain(K)
 
-3. Фиксированная длительность **без warmup, с cooldown**
+* Ставим `cooldown_until = now+K`; постим до него и завершаем.
+* Зоны: **Main** до клика, затем **Cooldown** K s.
 
-```
-duration=40, warmup=0, cooldown=5
-[ Main (35s) ][ Cooldown (5s) ]
-t0 ------------------- t0+35 ------- t0+40
-```
+### 7) Ранний стоп во время Warmup
 
-* UI: авто-таймер ставится на **границу Main**: `t0 + (40 - 5)` → `stop(drain, cooldown_s:5)`.
-* Backend: проставит `__meta.draining_started_at` и `__meta.cooldown_until = t0+40`. До `cooldown_until` апдейты принимаются, после — вернёт `control.stop:true`.
-* Runner: продолжает постить метрики до `cooldown_until`, затем завершает.
-* Графики: зелёный **Main** до `t0+35`, синий **Cooldown** 5s.
+* `immediate` — прогон завершается без **Main**.
+* `drain(K)` — Warmup → Cooldown (без **Main**).
 
----
+### 8) Ранний стоп во время Main
 
-4. Фиксированная длительность **с warmup и с cooldown**
+* `immediate` — обрыв **Main**, предупреждаем «укорочен».
+* `drain(K)` — корректный хвост **Cooldown**.
 
-```
-duration=40, warmup=10, cooldown=5
-[ Warmup (10s) ][ Main (25s) ][ Cooldown (5s) ]
-t0 ----------- t0+10 ---------- t0+35 ------- t0+40
-```
-
-* UI: авто-таймер на `t0 + (40 - 5)` → `stop(drain, cooldown_s:5)`.
-* Backend/Runner: как в п.3.
-* Графики: три зоны — **Warmup** 10s, **Main** 25s, **Cooldown** 5s.
-
----
-
-5. **Duration OFF**, ручной стоп **immediate**
-
-```
-duration: OFF, cooldown может быть задан, но игнорируется для immediate
-[ Main … until manual stop ]
-t0 --------------------- (End) → stop(immediate)
-```
-
-* UI: кнопка **End** шлёт `stop(immediate)`.
-* Backend: на ближайшем апдейте вернёт `control.stop:true`.
-* Runner: завершает сразу.
-* Графики: одна зона **Main** от первой точки до конца.
-
----
-
-6. **Duration OFF**, ручной стоп **drain** с заданным `cooldown_s`
-
-```
-duration: OFF, cooldown_s=K
-[ ... Main ... ][ Cooldown (K s) ]
-               (End) → stop(drain,K)
-```
-
-* UI: **End** вызывает `stop(drain, cooldown_s:K)` (можно спрашивать подтверждение).
-* Backend: ставит `draining_started_at` и `cooldown_until = now + K`.
-* Runner: постит до `cooldown_until`, затем финальный `stopped`.
-* Графики: зелёный **Main** до клика, затем синяя зона **Cooldown** ровно `K` секунд.
-
----
-
-7. **Ранний ручной стоп во время Warmup**
-
-* **immediate**:
-
-  ```
-  [ Warmup ... ] (End) → stop(immediate)
-  ```
-
-  Прогон мгновенно завершится, **Main** не наступит.
-* **drain(K)**:
-
-  ```
-  [ Warmup ... ][ Cooldown (K s) ]
-               (End) → stop(drain,K)
-  ```
-
-  Backend/Runner отработают стандартно; на графике Warmup → Cooldown, без Main.
-
----
-
-8. **Ранний ручной стоп во время Main**
-
-* **immediate**:
-
-  ```
-  [ Warmup ][ Main ... ] (End) → stop(immediate)
-  ```
-
-  Завершение сразу, зелёная зона обрывается; предупредить, что **Main укорочен**.
-* **drain(K)**:
-
-  ```
-  [ Warmup ][ Main … ][ Cooldown (K s) ]
-                      (End) → stop(drain,K)
-  ```
-
-  Корректный хвост Cooldown, метрики стабильнее; показать «досрочно завершён».
-
----
-
-9. **Авто-drain** при Duration ON + Cooldown ON (без ручного вмешательства)
+### 9) Авто-drain при Duration ON + Cooldown ON
 
 * UI сам вызовет `stop(drain, cooldown_s)` в точке `t0 + duration - cooldown`.
-* Дальше — как в п.3/4: дорисуем синюю зону и автоматический `stopped` после `cooldown_until`.
+
+### 10) Отмена в очереди
+
+* Статус `queued` + End → `aborted` (графиков нет).
+
+### 11) Недопустимая конфигурация
+
+* Любая попытка `duration_s ≤ warmup_s + cooldown_s` → **400**.
+  UI подсветит поля: «Warmup + Cooldown не должны превышать Duration».
 
 ---
 
-10. **Отмена в очереди** (ещё не стартовал)
-
-* Если статус `queued`, клик **End** приводит к `aborted` (отдельный путь), графиков нет.
-
----
-
-11. **Недопустимая конфигурация**
-
-* Любой старт, где `duration_enabled` и `duration_s ≤ warmup_s + cooldown_s` → **400**.
-* UI показывает подсказку: «Warmup + Cooldown не должны превышать Duration».
-
----
-
-## Что видим на графиках
+## Что именно видим на графиках
 
 * Зоны строятся **по плану** из `config.__meta.phase_plan` + `run.started_at`.
-  Если плана нет — используем `timeseries.phase` от раннера. Если нет и этого — рисуем одну зону **Main** по данным.
-* Цвета: **Warmup** (красный), **Main** (зелёный), **Cooldown** (синий). Легенда и подписи фаз есть, тултип показывает текущую фазу под курсором.
-* Все виджеты синхронизированы по оси времени (`syncId = runId`).
-* Ровная сетка точек достигается, если раннер берёт шаг из `config.time.step` (фолбэк `1s`).
+  Нет плана — пробуем `timeseries.phase`. Нет и этого — одна зона **Main** по данным.
+* Цвета: Warmup (красн.), Main (зел.), Cooldown (син.).
+  Легенда по наличию хотя бы одного span; тултип показывает фазу под курсором.
+* Все виджеты синхронизированы (`syncId` общий).
+* Ровная сетка: runner берёт `config.time.step` → точки кратны шагу UI.
 
 ---
 
 ## Мини-шпаргалка по вызовам
 
-* **Авто-таймеры (Duration ON)**:
+* **Авто-таймеры (Duration ON):**
 
-  * `cd > 0` → в `t0 + (duration - cd)`: `POST /api/test-runs/stop { mode:'drain', cooldown_s:cd, reason:'auto_cooldown' }`
-  * `cd = 0` → в `t0 + duration`: `POST /api/test-runs/stop { mode:'immediate', reason:'auto_duration' }`
-* **Ручной End**:
+  * `cd > 0` → в `t0 + (duration - cd)`:
 
-  * Immediate: `POST /stop { runId, mode:'immediate', reason:'manual' }`
-  * Drain(K): `POST /stop { runId, mode:'drain', cooldown_s:K, reason:'manual_graceful' }`
+    ```http
+    POST /api/test-runs/stop { mode: "drain", cooldown_s: cd, reason: "auto_cooldown" }
+    ```
+  * `cd = 0` → в `t0 + duration`:
+
+    ```http
+    POST /api/test-runs/stop { mode: "immediate", reason: "auto_duration" }
+    ```
+* **Ручной End:**
+
+  * Immediate:
+
+    ```http
+    POST /stop { runId, mode: "immediate", reason: "manual" }
+    ```
+  * Drain(K):
+
+    ```http
+    POST /stop { runId, mode: "drain", cooldown_s: K, reason: "manual_graceful" }
+    ```
 * **Runner** завершает, когда:
 
   * получил `control.stop:true`, или
-  * наступило `__meta.cooldown_until`, или
+  * наступил `__meta.cooldown_until`, или
   * `/update` отвечает `204/410`.
-
-Эти сценарии покрывают все комбинации Warmup/Main/Cooldown в текущей реализации.
-
 
 ---
 
 ## Полезные детали интеграции
 
-* **Единственный источник трафика:** `config.traffic.rps_target` (меняется hot-patch’ами во время прогона).
-* **Выравнивание по шагу:** `config.time.step` → runner `stepMs` → точки на сетке UI.
-* **`progress_pct`:** (опционально) заполняется раннером как доля `(elapsed / (warmup+main+cooldown)) * 100` при `duration_enabled`; иначе `null`. Нужен для компактных индикаторов прогресса и статусов.
-* **204 на `/results`:** означает «активного/нового payload нет» (run завершён или данных ещё нет).
+* **Единственный источник трафика:** `config.traffic.rps_target` (hot-patch обновления допускаются).
+* **Выравнивание по шагу:** `config.time.step` → runner `stepMs` → коммутируемость линий и фазовых зон.
+* **`progress_pct` (опц.):** при `duration_enabled` = `(elapsed / (warmup+main+cooldown)) * 100`, иначе `null`.
+* **204 на `/results`:** «нового payload нет» (либо активного прогона нет, либо ещё не настало).
 
 ---
 
@@ -355,7 +292,6 @@ POST /api/test-runs/start
 
 ```json
 "config": {
-  "...": "...",
   "__meta": {
     "phase_plan": { "warmupMs": 10000, "mainMs": 25000, "cooldownMs": 5000 }
   }
@@ -373,34 +309,43 @@ POST /api/test-runs/stop
 
 ---
 
-## Ошибки и защита от конфигов
+## Ошибки/защита конфигов
 
-* Если `duration_enabled` и `duration_s < warmup_s + cooldown_s` → **400** на старте.
-* Дубликаты или «мусор» в конфиге стираются/нормализуются (например, старые `arrivals`).
-* Защита: один активный прогон на проект/пользователя.
+* `duration_enabled` + `duration_s < warmup_s + cooldown_s` → **400** на `/start`.
+* Дубликаты/«мусор» чистятся (старые `arrivals.*`, лишние поля).
+* Гарантия: **один активный прогон** на архитектуру (частичный уникальный индекс).
 
 ---
 
 ## Контрольный лист при отладке
 
-* В DevTools → Network на `/start`: проверь, что уходят **`duration_s`, `warmup_s`, `cooldown_s`** и `duration_enabled/phases_enabled`.
-* В БД у run.config.__meta должен появиться **`phase_plan`**.
-* Логи раннера: апдейты идут с шагом `time.step`; на апдейте после границы (или после `cooldown_until`) приходит `control.stop:true`.
-* На графиках видны цветные зоны; тултип показывает фазу; мини-линии синхронны.
+* `Network → /start`: уезжают `duration_s`, `warmup_s`, `cooldown_s`, флаги `*_enabled`.
+* В БД у `run.config.__meta` есть **`phase_plan`**.
+* Логи раннера: апдейты с шагом `time.step`; после границы или `cooldown_until` приходит `control.stop:true`.
+* На графиках есть цветные зоны; тултип показывает фазу; мини-линии синхронны.
+* При пустых/единичных данных график всё равно показывает оси/сетку (скелет/«техточка»).
 
 ---
 
 ## FAQ
 
-**Почему нет отдельного вызова `/stop` в логах при автозавершении?**
-Потому что бэкенд отдаёт `control.stop:true` прямо в ответе на `/update` — раннер немедленно завершает прогон и шлёт финальный `stopped`.
+**Почему не видно отдельного `/stop` при автозавершении?**
+Потому что бэкенд отдаёт `control.stop:true` в ответ на `/update`, и раннер сразу завершает прогон финальным статусом.
 
-**Нужно ли постить `timeseries.phase`?**
-Не обязательно. Зоны строятся по `__meta.phase_plan`. Потоковая фаза — лишь полезный фолбэк/диагностика.
+**Обязателен ли `timeseries.phase`?**
+Нет — фазы строятся по `__meta.phase_plan`. Потоковая фаза — полезный фолбэк/диагностика.
 
 **Как считаем `progress_pct`?**
-Как долю от общего запланированного окна (warmup+main+cooldown), если оно задано. При ручных прогонах — `null`.
+По доле от `warmup+main+cooldown`, если Duration ON. В ручных прогонах — `null`.
 
 ---
 
-Если захочешь — добавлю схемку данных (plantuml/mermaid) и короткий «sequence diagram» для старт→апдейты→drain→stop.
+### Примечания по фронту (актуально на сегодня)
+
+* Рендер — **Recharts** (`LineChart`, `XAxis`, `YAxis`, `Tooltip`, `Brush`, `ReferenceArea`).
+* Общий `syncId` для всех графиков одного прогона (обычно `'results-sync'`).
+* В терминале фиксируем X-домен по плану; в live правая граница двигается.
+* Никогда не оставляем контейнер без высоты — иначе «белый график».
+* Перед рендером — обязательный `normalizeAndCap(series, 1200, true)`.
+
+
