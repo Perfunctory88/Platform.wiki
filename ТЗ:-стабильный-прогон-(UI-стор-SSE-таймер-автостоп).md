@@ -1,386 +1,369 @@
-Окей, обновил документ с учётом изменений из этого чата (перешли на Recharts, уточнили приоритет источников статуса, фазовый план/отрисовку, server-elapsed, автостоп, фиксы по «белому графику», cap и т. д.).
-
 # Цель
 
-Обеспечить стабильную и предсказуемую работу прогона от старта до завершения: корректная агрегация статусов, «честный» таймер, авто-завершение по длительности, логичное поведение кнопок Run/End, отсутствие «оживаний» после перезагрузки и устранение гонок между источниками данных.
+Надёжный и предсказуемый прогон от старта до терминала: единые источники истины, «честный» таймер из сервера, корректная агрегация статусов без регрессов, автозавершение по длительности, устойчивый стрим, Recharts-графики без «белых полотен» и исчезающих фаз, понятные кнопки Run/End.
 
 ---
 
-# Область работ
+# SSOT (единый источник)
 
-**Backend**
-`/api/test-runs/start`, `/api/dispatch/tick`, `/api/ai/simulate`, `/api/test-runs/update`, `/api/test-runs/metrics`, `/api/test-runs/{id}/stream`, `/api/test-runs/current`, `/api/test-runs/history`, `/api/test-runs/{id}/results`, `/api/test-runs/events`, `/api/test-runs/stop`.
-
-**БД**
-Таблицы `test_runs`, `test_metrics`, `test_run_events` + индексы/ограничения.
-
-**Frontend**
-Хуки: `useRunStream`, `useRunResults`, `useAutoStop`, `useTestRunsBinding`, `useDebouncedRunPatch`.
-Стор (Zustand): `testRunSlice`, `GlobalStore` (флаги/селекторы/типизация).
-Компоненты: `ResultsPanel`, `ResultsHeader`, `Elapsed`, `TestParamsPanel`, `HydrateCurrentRun`, `AutoStopController`, `HistorySidebar`, **Recharts**-чарты (`GenericLineChart`, `PhaseBands`, `ChartsTab`).
-Типы: единый набор терминальных статусов и интерфейсы стора.
+* `test_runs`: статусы, времена (`created_at`, `started_at`, `ended_at`), **`metrics.kpis` (числа)**, **`metrics.elapsed_ms`** (UI-таймер), флаги стопа/причины/источники.
+* `test_metrics`: **все** тайм-серии (fact-table, без KPI/elapsed).
+* `test_run_events`: журнал.
+* SSE `/stream`: статус/KPI/`elapsed_ms` читает из `test_runs`, ряды (boot+дельты) — **только** из `test_metrics`.
 
 ---
 
-# Единый источник истины (SSOT)
+# Непересекаемые инварианты
 
-* `test_runs` — статусы, времена (`created_at`, `started_at`, `ended_at`), **`metrics.kpis` (числа)**, **`metrics.elapsed_ms`** (истина для UI-таймера), флаги стопа/причины.
-* `test_metrics` — **все** тайм-серии (fact-table, без KPI/elapsed).
-* `test_run_events` — журнал событий.
-* SSE `/stream` читает статус/KPI/`elapsed_ms` из `test_runs`, а ряды — **только** из `test_metrics` (boot-snapshot + дельты).
-
----
-
-# Обязательные инварианты
-
-1. `/update` **в каждом тике** присылает актуальный `elapsed_ms` (включая финальный в терминале).
-2. UI-таймер приоритетно использует серверный `elapsed_ms`; fallback — `now - started_at`. В терминале таймер «замораживается».
-3. **Запрет регресса статуса**: из терминала нельзя вернуться в non-terminal на фронте.
-4. Один активный (queued|running) прогон **на архитектуру** (guard на бэке + частичный уникальный индекс).
-5. Нормализация рядов на фронте: `expandMetricSeries → dedupeKeys → normalizeAndCap(1200, true)`; cap ≤ 1200 точек/ключ.
-6. Визуализация на **Recharts**; контейнеру графика всегда задана высота (иначе «белое полотно»).
+1. `/api/test-runs/update` **в каждом тике** присылает актуальный `elapsed_ms` (на финале — финальный).
+2. UI-таймер: приоритетно `elapsed_ms` с сервера; fallback `now - started_at`. В терминале таймер «заморожен».
+3. **Запрет регресса статуса**: терминал нельзя «понизить» приходом позднего `running` из SSE.
+4. Один активный (`queued|running`) прогон **на архитектуру** (частичный уникальный индекс + guard).
+5. Клиентская нормализация рядов: `expandMetricSeries → dedupeKeys → normalizeAndCap(1200, true)`; **cap ≤ 1200/ключ**.
+6. Recharts: у каждого графика фиксирована высота контейнера; график всегда рисует оси/сетка даже при 0–1 точке.
 
 ---
 
-# Backend — поведение и устойчивость
+# Backend
 
-## `/api/test-runs/start` (идемпотентный)
+## `/api/test-runs/start` (идемпотентно)
 
-* Валидирует/нормализует конфиг. Если пользователь отключил duration — ставит безопасный дефолт `duration_s = 60`.
-* Устанавливает `budget.include_cooldown` на основе флага из UI.
-* Создаёт запись в `queued`. **Не** запускает симулятор (только постановка в очередь).
-* Возвращает `{ run_id }` и снимок `test_runs`.
+* Нормализация фаз: `duration_s`, `warmup_s`, `steady_s|main_s`, `cooldown_s`.
+* Если duration выключен — **дефолт** `duration_s = 60`.
+* `budget.include_cooldown` задаётся из UI.
+* Пишет `queued`. **Не запускает** раннер.
 
 ## `/api/dispatch/tick`
 
-* Атомарно переводит `queued → running` (учёт слотов, `CRON_SECRET`), вызывает симулятор (fire-and-forget).
-* Гарантирует «один активный на архитектуру».
+* Атомарный перевод `queued → running` (слоты, `CRON_SECRET`) + fire-and-forget раннер.
+* Гарантия «один активный на архитектуру».
 
-## `/api/ai/simulate` (цикл раннера)
+## `/api/ai/simulate` (цикл)
 
-* Периодически:
-
-  * `/update`: статус (`running|…|stopped|aborted|failed|completed`), KPI, **`elapsed_ms`**, stop/mode/причины; на финале проставляет `ended_at` и финальный `elapsed_ms`.
-  * `/metrics`: батчи рядов (idempotent-upsert), **grid-align** (`METRICS_GRID_MS`), канонизация ключей; **без** KPI/elapsed.
-  * `/events`: необязательный журнал.
+* `/update`: статус, KPI, **`elapsed_ms`**, `started_at/ended_at?`, флаги/причины.
+* На финале — обязательно `ended_at` и финальный `elapsed_ms`.
+* `/metrics`: батчи, **grid-align** по `METRICS_GRID_MS`, **только** тайм-серии.
+* `/events`: опциональный журнал.
 
 ## `/api/test-runs/update`
 
-* Принимает **только** статус/KPI/`elapsed_ms`/флаги/времена.
-* На финал: выставляет `ended_at`, фиксирует **финальный** `elapsed_ms`.
-* Возвращает `control: { stop?: boolean, mode?: 'drain'|'immediate' }` для корректного завершения раннера.
+* Принимает **только**: статус/KPI/`elapsed_ms`/флаги/времена.
+* Возвращает `control: { stop?: boolean, mode?: 'drain'|'immediate' }`.
 
 ## `/api/test-runs/metrics`
 
-* Принимает точки/ряды; требует `RUNNER_SECRET`; применяет **grid-align** (по `METRICS_GRID_MS`).
+* Требует `RUNNER_SECRET`.
+* Канонизация ключей (`throughput_rps`, `p50_ms`, `p95_ms`, `p99_ms`, `error_rate`, `target_rps`).
+* **Grid-align** per-row (учёт `bucket_ms` и `grid_origin_ms` для каждой строки).
 
 ## `/api/test-runs/{id}/stream` (SSE)
 
-* Boot-snapshot: по ключу отдаёт хвост ≤ 1200 точек; запоминает `lastSentTs[key]`.
+* Boot-snapshot ≤ 1200/ключ; фиксирует `lastSentTs[key]`.
 * Дельты: только `t > lastSentTs[key]`.
 * События: `run.status`, `kpi.updated`, `metrics.delta`, heartbeat.
-* Устойчивость: один `controller.close()` (флаг), heartbeat-таймер (+ очистка), проверка `desiredSize` перед `enqueue/close`.
+* Устойчивость: **однократный** `close()` (флаг), `clearTimeout` heartbeat, проверка `desiredSize` перед `enqueue/close`, монотонный `id`.
 
-## `/api/test-runs/current`, `/history`, `/results`, `/events`
+## `/current`, `/history`, `/results`, `/events`
 
-* `/current`: 204 **не** затирает локальный `currentRun`, если SSE свежий (< 5 s).
-* `/results`: агрегированная выборка (series/kpis/elapsed/meta.cursorTs + **meta.phasePlan/fixedDomain** при наличии).
-* `/history`: список последних прогонов с финальными полями.
-* `/events`: постранично, по `run_id`.
+* `/current`: ранний `204` **не** чистит `currentRun`, если SSE свежий < 5s.
+* `/results`: series/kpis/**elapsed_ms**/meta.cursorTs + **meta.phasePlan**/**fixedDomain** (если есть).
+* `/history`: последние прогоны с финальными полями.
+* `/events`: курсорная пагинация.
 
 ## `/api/test-runs/stop`
 
-* Режимы:
+* `immediate`: `running → stopped`, `queued → aborted`.
+* `drain`: учитывает `cooldown_s`; `include_cooldown_for_budget` — из UI.
 
-  * `immediate`: `running → stopped`, `queued → aborted`.
-  * `drain`: учитывает `cooldown_s`, опционально `include_cooldown_for_budget`.
-* Возвращает новый снимок `test_runs` и/или `control` для раннера.
-
-## Индексы/ограничения БД
+## Индексы
 
 * `test_metrics`: BTREE `(run_id, entity_type, entity_id, metric, ts)` + BRIN по `ts`.
-* Частичный уникальный индекс «один активный на архитектуру» в `test_runs`
-  (`WHERE status IN ('queued','running')`).
+* Частичный уникальный индекс «один активный на архитектуру» в `test_runs` (`WHERE status IN ('queued','running')`).
 
 ---
 
-# Frontend — функциональные требования
+# Frontend
 
-## Аггрегация статуса и «живости»
+## Агрегация статуса/живости (приоритет источников)
 
-**Новый приоритет источников (как в коде):**
-`stream → results → store → fallback`.
-
-```ts
-const TERMINALS = new Set(['stopped','aborted','failed','completed']);
-
-finalStatus = coalesce(stream.status, results.status, store.currentRun?.status);
-isTerminal = TERMINALS.has(finalStatus);
-isActiveRun = !isTerminal && (finalStatus === 'running' || finalStatus === 'queued');
-
-// надёжные признаки «живости» для блокировок UI
-likelyActive = isActiveRun
-  || store.isRunning
-  || (store.hasCurrentOnServer && !!store._lastStartedRunId);
-
-// Запрет регресса: если уже терминал локально — игнорим запоздалый 'running' из SSE.
+```
+stream → results → store → fallback
 ```
 
-**Нормализация финального статуса для авто-дюрации:**
-если сервер прислал `stopped` с `stop_reason.kind in {'auto_duration','timeout','duration'}` — в UI показываем `completed`.
+* `TERMINALS = {'stopped','aborted','failed','completed'}`.
+* `finalStatus` берём по приоритету; терминальность считаем из него.
+* `likelyActive = !terminal && (finalStatus in {'running','queued'}) || store.isRunning || (store.hasCurrentOnServer && !!store._lastStartedRunId)`
+* **Запрет регресса**: если локально уже терминал — игнорировать поздний `running`.
+
+### Нормализация «auto-duration → completed»
+
+Если пришёл `stopped` с `stop_reason.kind ∈ {'auto_duration','timeout','duration'}`, в UI показывать `completed`.
 
 ## Стрим/поллинг
 
-* `streamEnabled = false`, если ран терминальный (по `ended_at`/истории/`/results`/флагу `terminal`).
-* Поллинг `/results` включён до терминала; при терминале — выключается.
+* `streamEnabled = false` для терминальных; поллинг `/results` останавливается в терминале.
+* `stableRunId` держим по цепочке: `bindingCurrentRun.id || lastRunIdRef || runResultsRunId || _lastStartedRunId`.
 
-## Выбор «текущего» прогона в `ResultsPanel`
+## Выбор «текущего» прогона
 
-* Держим `lastRunSnapshotRef` и `lastRunIdRef`.
-* `selectedRun = bindingCurrentRun → streamTargetRun → lastRunSnapshotRef → (если выбран конкретный id — поиск в истории)`.
-* На холодном старте при `activeId='current'` и пустом `currentRun` — берём последний из истории, обновляем `lastRunIdRef`.
+* Снапшоты: `lastRunSnapshotRef`, `lastRunIdRef`.
+* `selectedRun = bindingCurrentRun → streamTargetRun → lastRunSnapshotRef → (поиск в истории для конкретного id)`.
+* При холодном старте в табе «current» и пустом `currentRun` — берём последний из истории.
 
-## `ResultsHeader` / `Elapsed`
+## `ResultsHeader` / `Elapsed` (унифицированный API)
 
-* Унифицированный API `Elapsed`: `{ startedAt?: string|null; msOverride?: number; className?: string }`.
-* Пока ран активен — передаём `startedAt` (без `msOverride`).
-* В терминале — `msOverride = финальный elapsed_ms`, `startedAt = null` → таймер «заморожен».
+* `Elapsed` принимает `{ startedAt?: string|null; msOverride?: number; className?: string }`.
+* Активный ран: передаём `startedAt` (без `msOverride`).
+* Терминал: `startedAt = null`, `msOverride = serverElapsedMs`.
 
-## `TestParamsPanel` — кнопки Run/End и параметры
+## `TestParamsPanel` (Run/End)
 
 * `currentRun` — либо валидный объект, либо `null` (никаких `{}`).
-* Доступность:
+* `canRun = !likelyActive`, `canEnd = (resolvedRunId!=null) && likelyActive && !isStopping`.
+* При `beginRun`: **сразу** `isStarting=true` и **`isRunning=true`** (мгновенная блокировка повторного старта).
+* При `stopRun`: **не** обнулять `currentRun`; ставить `requested_stop`, `isStopping=true`; оптимистично применять статус, затем `loadCurrent(force)/loadHistory`.
 
-  * `canRun = !likelyActive`
-  * `canEnd = (resolvedRunId != null) && likelyActive && !isStopping`
-* При `beginRun`: мгновенно ставим `isStarting=true` и **`isRunning=true`**, чтобы заблокировать повторный запуск.
-* При `stopRun`: **не** обнулять `currentRun`; ставим `requested_stop`, `isStopping=true`; оптимистично применяем статус, потом `loadCurrent(force)`/`loadHistory`.
+> Порядок хуков: все селекторы стора (например, `isStarting`) объявляются **до** использования в вычислениях.
 
-**Правило порядка деклараций (исправление ошибки):**
-переменные из стора (напр. `isStarting`) объявляются **до** их использования в вычислениях.
+## Автостоп
 
-## Автостоп (`AutoStopController`)
-
-* Активен, если:
-
-  * `duration_ms > 0` (из `duration_s | time.duration_s | warmup+steady+cooldown`);
-  * есть `started_at`;
-  * ран **не терминальный**; SSE жив.
-* Источник времени: `run.metrics.elapsed_ms ?? (now - started_at)`.
-* Стреляет один раз; сброс флага по смене `run.id`/статуса.
+* Активируется, если `duration_ms > 0`, есть `started_at`, ран не терминальный, SSE жив.
+* Время: `elapsed_ms (server) ?? now - started_at`.
+* Единственный выстрел; reset при смене `run.id`/статуса.
 * Режим: `drain` при `cooldown_s>0`, иначе `immediate`.
-* Порог: не стрелять в «0 ms» (`remaining <= ~50 ms`).
+* Не стрелять при `remaining <= 50ms`.
 
-## Горячие патчи параметров
+## Горячие патчи (пример RPS)
 
-* Дебаунс 200 мс; RPS шлём **в серию**:
+* Дебаунс ≥ 200 мс.
+* Точка цели в серию:
 
 ```ts
 schedulePatch({ append: { timeseries: { target_rps: [[Date.now(), rps]] } } }, 200);
 ```
 
-## Длительность / Warmup / Cooldown (UX и данные)
+## Длительность / Warmup / Cooldown
 
-* Валидация: `warmup + cooldown < duration` (если duration включён).
-* В конфиг запуска `budget.include_cooldown` идёт из UI. В Stop-modal для `drain` можно указать `include_cooldown_for_budget`.
-* **Фазовый план на фронте строится из любого из источников (достаточно одного):**
-
-  1. **План/мета:** `meta.phasePlan` или `run.plan.phases` с длительностями (`warmupMs|mainMs|cooldownMs`) + старт (`run.started_at`), либо `run.config.phases` (`warmup_s`,`steady_s|main_s`,`cooldown_s`) + `run.started_at`.
-  2. **Стримовая метрика:** `timeseries.phase` / `phase`: точки `{ t, v: 'warmup'|'main'|'cooldown' }`.
+* Валидация UI: `warmup + cooldown < duration` (если duration ON).
+* В запуск кладём `budget.include_cooldown` (из UI).
+* В Stop-modal (режим `drain`) пробрасываем `include_cooldown_for_budget`.
 
 ---
 
 # Визуализация (Recharts)
 
-## Почему Recharts (на сейчас)
+## Базовые правила
 
-* Быстрый стабильный шиппинг: `LineChart/XAxis/Brush/ReferenceArea` закрывают RPS/latency/error + фазовые зоны.
-* Синхронизация нескольких графиков через `syncId`.
-* SVG пригоден до суммарно ~6–10k точек/чарт (у нас cap 1200/ключ × 3–5 линий).
+* У каждого графика контейнер с фиксированной высотой (например, `h-[220px]`).
+* При 0 точек — рисуем «скелет» (оси/сетка видны); при 1 точке — добавляем «техническую» вторую `t+1`.
+* Домены безопасные: если расчёт дал NaN — используем `['dataMin','dataMax']` и/или фикс-домен.
+* Cap применён заранее (≤1200/ключ).
 
-## Технические детали реализации
+## Источники фаз (любой один достаточен)
 
-* Компоненты: `GenericLineChart`, `PhaseBands`, `ChartsTab`.
-* **Безопасные домены:**
+1. `results.meta.phasePlan` **или** `run.plan.phases` + `started_at`.
+2. `run.config.phases` (`warmup_s`, `steady_s|main_s`, `cooldown_s`) + `started_at`.
+3. Стримовая серия `timeseries.phase` (`{t, v:'warmup'|'main'|'cooldown'}`).
 
-  * Если `useChartDomain` вернул NaN → `['dataMin','dataMax']`.
-  * При пустых данных строим «скелет» по `phases`/`fixedDomain`/текущему времени.
-  * При единственной точке — добавляем «техническую» вторую точку (+1 ms), чтобы оси и сетка появились.
-* **Фазы:** `PhaseBands` использует `PHASE_FILL` и принимает `label` **или** `phase` (`warmup|main|cooldown`); последний сегмент расширяем на `+1ms`, чтобы заливка не обрывалась.
-* **Синхронизация:** общий `syncId='results-sync'`; Brush включён обычно только на верхнем графике.
-* **Cap:** `normalizeAndCap(series, 1200, true)` перед рендером.
-* **KEY-ALIASES:** в `GenericLineChart` учитываем привязки (`throughput↔throughput_rps|rps`, `p50_ms↔p50`, …).
-* **Контейнер:** каждой секции графика задана высота (`h-[220px]`), иначе Recharts отдаст пустой SVG.
+## Плановый домен (X)
+
+* `plannedDomain = [startTs, startTs + (warmup+main+cooldown)]`.
+* **Live:** не фиксируем домен фазой; график расширяется вправо по данным.
+* **Terminal:** **фиксируем** домен на `plannedDomain` (если валиден) — X-разметка и фазы остаются видимыми.
+
+## Кэш «последнего снимка» (чтобы линия/фазы не исчезали после Stop)
+
+* В `GenericLineChart` держим:
+
+  * `lastRowsRef`: последний **непустой** набор рядов (по числовым значениям), обновляется **сразу после** построения `withEdge`.
+  * `lastNumericRef`: уникальные `{t,v}` из последнего непустого снимка.
+* **В терминале рендерим строго кэш** (если он есть). Baseline (две null-точки) **не используем**, когда есть кэш.
+* `numeric = from(baseRows) || lastNumericRef.current`.
+
+## Не «подрезать» фазы по окну данных в терминале
+
+* После Stop фазы **не** пересекаем с «узким» окном.
+* `spansClamped` в терминале строим по `plannedDomain`/кэшу, чтобы main/warmup/cooldown не исчезали.
+
+## Тултип и синхронизация
+
+* **Только локальный тултип:** `shared={false}`, `cursor={false}`; показываем подсказку **только** на наведённом графике (локальный `hovered`-state).
+* `syncId='results-sync'` используем **только** для совместного pan/zoom/brush, не для тултипов.
+
+## Легенда фаз
+
+* Рендерим **только** на верхнем графике (Throughput).
+* Размещение: **справа**, вертикально; маркеры — **маленькие прямоугольники**.
+* Текст — только названия фаз на английском: `Warmup`, `Main`, `Cooldown`.
+* Цвета — **из одного источника** `phaseColors.PHASE_FILL` (`warmup|main|cooldown`) — те же, что в `PhaseBands`.
+* Рендер легенды — **после** вычисления `spansClamped` (чтобы не было «used before declaration»).
+
+## Тики X
+
+* Строим по текущему **контролируемому** домену (учитывает pan/zoom/fixedDomain).
+* «Красивые» шаги: 1–2–5–10–15–30 s …; всегда видны края окна.
+
+## Алиасы метрик (встроено в `GenericLineChart`)
+
+* `throughput ↔ throughput_rps|rps`
+* `target_rps ↔ rps_target|target`
+* `p50_ms ↔ p50`, `p95_ms ↔ p95`, `p99_ms ↔ p99`
+* `error_rate ↔ err_rate|errors_rate`
+* Поддерживаем форматы точек `[t,v]` и `{t|time, v|y|value}`; `toMs` приводит время к миллисекундам.
 
 ---
 
-# Типы/TS и код-стайл
+# Типы/контракты/код-стайл
 
-* Все селекторы `useGlobalStore` типизированы `(s: GlobalStore) => ...` (никаких `implicit any`).
-* `currentRun` — строго `null` или валидный объект (без пустых `{}`).
-* Единые имена полей времени: `started_at`, `ended_at`.
-* Текст/комменты — UTF-8 (без «�»).
+## Обязательные типы (клиент)
+
+* `PhaseSpan = { phase?: 'warmup'|'main'|'cooldown'|string; label?: string; from: number; to: number }`
+* `SeriesDict = Record<string, Array<[number, number] | {t|time: number|string, v|y|value: number}>>`
+* `TestRun` (из вашего `types/testRun.ts`) + `TestRunConfig` (с `phases`).
+
+## Пропсы `ChartsTab`
+
+```ts
+type FixedDomain = { x1: number; x2: number };
+
+type ChartsResultsLike = {
+  series?: SeriesDict;
+  meta?: {
+    phases_effective?: PhaseSpan[];
+    startTs?: number | string | null;
+    config?: TestRunConfig | null;
+  };
+};
+
+type Props = {
+  results: ChartsResultsLike | null | undefined;
+  run: TestRun | null;
+  alive: boolean;
+  fixedDomain?: FixedDomain;
+};
+```
+
+* `phases` берём как `results?.meta?.phases_effective ?? (run as any)?.phases_effective` с нормализацией `toMs`.
+* `plannedDomain` строим из `results?.meta?.startTs ?? run?.started_at` и `phases/config.phases`.
+* В **терминале** пробрасываем в графики `fixedDomain = plannedDomain ?? fixedDomain` (если валиден).
+* `showPhaseLegend` — **только** для Throughput.
+
+## Порядок объявлений
+
+* Никаких «A 'return' only inside function» — файл экспортирует `export default function …`.
+* Любые переменные/селекторы (`isStarting` и пр.) объявляются до первого использования.
+* Все импорты (`toMs`, типы, компоненты) присутствуют **в явном виде**.
+
+## Код-стайл
+
+* Стор типизирован `(s: GlobalStore) => …`; нет `implicit any`.
+* `currentRun` — строго `null`/валидный объект (не `{}`).
+* Строки/комментарии — UTF-8 (никаких «�»).
 
 ---
 
 # Нефункциональные требования
 
-* Нет утечек таймеров/стримов: один heartbeat-таймер, один `close()`, очистки на реконнекте.
-* UI стабилен при reload: таймер не «оживает» на старых прогонах, кнопки в корректном состоянии.
-* Производительность: кап рядов ≤ 1200 на ключ, без лишних мерджей/аллокаций.
-* Чарты без «белых» экранов: задана высота, безопасные домены, фолбэк-ряды.
+* Стрим/таймеры: нет утечек — один heartbeat-таймер, один `closeOnce()`.
+* Производительность: ≤1200 точек/ключ; мерджи/аллокации минимальны.
+* Reload-устойчивость: на терминале таймер не тикает, стрим не поднимается, кнопки корректны.
+* Графики: не «белеют» (высота, скелетные ряды, безопасные домены).
 
 ---
 
-# Acceptance-критерии
+# Acceptance
 
-1. **Старт**
-   Нажали Run → кнопка мгновенно заблокирована, End активна; статус идёт `queued → running`; таймер пошёл.
-
-2. **Автостоп по длительности**
-
-   * `duration=10s`, без cooldown: через ~10 s UI в терминале, таймер «замёрз», в БД `ended_at` и финальный `elapsed_ms`.
-   * С cooldown: режим `drain`, финал после cooldown; UI/БД консистентны; при `stop_reason=auto_duration|timeout|duration` UI показывает `completed`.
-
-3. **Ручной стоп**
-   Нажали End → статус `stopped|aborted` (по контексту), Run снова активен, таймер заморожен (финальный `elapsed_ms`).
-
-4. **Reload**
-   Перезагрузили страницу на терминальном прогоне — таймер не тикает; стрим не подключается; статус терминальный; Run активен, End — нет.
-
-5. **Нет «понижения» статуса**
-   После фиксированного терминала запоздалые `running` из SSE не меняют UI/стор.
-
-6. **Ряды**
-   SSE boot-snapshot ≤ 1200, дельты без дублей, `ts` монотонен; Recharts отображает оси/сетку/подсветку фаз.
-
-7. **Кнопки/подсказки**
-   При активном прогоне Run неактивен, End активен; при отсутствии — наоборот; подсказки объясняют причины.
-
-8. **Ошибки TS**
-   Нет `implicit any`; `Elapsed` — унифицированный API; нет «`Block-scoped variable 'isStarting' used before its declaration`».
+1. **Старт:** Run мгновенно блокируется, End активна; статус меняется `queued → running`; таймер пошёл.
+2. **Auto-duration:** без cooldown — терминал ≈ через duration; с cooldown — после drain; `ended_at`/`elapsed_ms` совпадают с UI.
+3. **Ручной Stop:** статус терминальный; Run снова активен; таймер заморожен финальным `elapsed_ms`.
+4. **Reload на терминале:** стрим не запускается; таймер «замёрз»; статус терминальный; кнопки корректны.
+5. **Без регрессов:** поздний `running` из SSE не меняет терминал.
+6. **Ряды/дельты:** boot ≤1200, без дублей; X-тики стабильны; оси/сетка всегда видны.
+7. **Графики после Stop:** линия и фазы **не исчезают** (кэш/фикс-домен работают).
+8. **Тултип:** показывается **только на наведённом** графике; не шарится.
+9. **Легенда фаз:** только на Throughput; справа; прямоугольники; надписи `Warmup | Main | Cooldown`; цвета = `PHASE_FILL`.
+10. **TS-чистота:** нет `implicit any`, `isStarting used before declaration`, «not a module», «cannot find name …».
 
 ---
 
-# Логи/диагностика
+# Диагностика/логи
 
-* Бэк: переходы статусов (до/после), фиксация `ended_at`/`elapsed_ms`, решения `control.stop`.
-* SSE: включение/выключение, причины (`terminal`, `ended_at`), один `close()`.
-* Клиент: активация автостопа (duration, elapsed, remaining), факт вызова `stopRun`, причины блокировок Run/End.
-* Визуализация: логируем крайние случаи (пустые серии, один-единственный пункт → добавлен «технический»).
+* Бэк: переходы статусов, `ended_at/elapsed_ms`, вывод `control.stop`.
+* SSE: причины включения/закрытия, один `close()`.
+* Клиент: включение автостопа и причины; вызов `stopRun`; блокировки Run/End.
+* Чарты: фиксация случаев 0–1 точка (включая добавление «техточки»), использование кэша в терминале.
 
 ---
 
-# Миграции и конфигурация
+# Миграции/ENV
 
-* Проверить, что тайм-серии **не** сохраняются в `test_runs`.
-* Убедиться, что `/update` всегда шлёт `elapsed_ms`.
-* Переменные окружения:
+* Убедиться, что тайм-серии **не** пишутся в `test_runs`.
+* `/update` **всегда** шлёт `elapsed_ms`.
+* ENV:
 
   * Диспетчер: `DISPATCH_ENABLED`, `DISPATCH_MAX_PARALLEL`, `CRON_SECRET`
-  * Симулятор: `SIM_STEP_MS`, `SIM_TICK_MS`, `SIM_POINTS_PER_TICK`
+  * Раннер: `SIM_STEP_MS`, `SIM_TICK_MS`, `SIM_POINTS_PER_TICK`
   * Метрики: `RUNNER_SECRET`, `METRICS_GRID_MS`
   * SSE/логи: `DEBUG_SSE`, `LOG_LEVEL`
 
 ---
 
-# Риски и меры
+# Мини-псевдокод ключевых мест
 
-* **Гонки источников** → приоритет `stream → results → store` и запрет «понижения».
-* **Залипание SSE** → `close-once`, heartbeat-очистки.
-* **Автостоп «стреляет один раз»** → сброс по смене `run.id`.
-* **Пустой `currentRun`** → строго `null`/валидный объект.
-* **Повторный старт** → мгновенная блокировка через `isRunning=true`.
-* **Белый график** → фикс высоты контейнера, безопасные домены, скелетные ряды, «техническая» 2-я точка.
-
----
-
-# Приложение А — Псевдокод ключевых мест
-
-**Агрегатор статуса и активности**
+**Финальный статус/живость**
 
 ```ts
 const TERMINALS = new Set(['stopped','aborted','failed','completed']);
 
-function deriveFinalStatus(s: {stream?: string; results?: string; store?: string}) {
-  return s.stream ?? s.results ?? s.store ?? null;
+function deriveFinalStatus(src:{stream?:string;results?:string;store?:string}) {
+  return src.stream ?? src.results ?? src.store ?? null;
 }
-function isTerminal(x?: string | null) { return !!x && TERMINALS.has(x); }
+function isTerminal(x?:string|null){ return !!x && TERMINALS.has(x); }
 
-function computeLikelyActive(ctx: {
-  finalStatus?: string | null;
-  storeIsRunning: boolean;
-  hasCurrentOnServer: boolean;
-  lastStartedRunId?: string | null;
-}) {
-  const activeByStatus = !!ctx.finalStatus && !isTerminal(ctx.finalStatus)
-    && (ctx.finalStatus === 'running' || ctx.finalStatus === 'queued');
-  const aux = ctx.storeIsRunning || (ctx.hasCurrentOnServer && !!ctx.lastStartedRunId);
-  return activeByStatus || aux;
+function computeLikelyActive(finalStatus?:string|null, storeIsRunning=false, hasCurrentOnServer=false, lastStartedRunId?:string|null){
+  const activeByStatus = !!finalStatus && !isTerminal(finalStatus) && (finalStatus==='running'||finalStatus==='queued');
+  return activeByStatus || storeIsRunning || (hasCurrentOnServer && !!lastStartedRunId);
 }
 ```
 
-**Нормализация финального статуса (auto-duration → completed)**
+**Нормализация авто-дюрации**
 
 ```ts
-function reasonKind(r?: string | { kind?: string }) {
-  if (!r) return ''; if (typeof r === 'string') return r.toLowerCase();
-  return (r.kind || '').toLowerCase();
-}
-function normalizeFinalStatus(run?: { status?: string; stop_reason?: any } | null) {
-  const st = (run?.status || '').toLowerCase();
-  if (st && st !== 'stopped') return st;
+function reasonKind(r?:string|{kind?:string}){ return typeof r==='string' ? r.toLowerCase() : (r?.kind||'').toLowerCase(); }
+function normalizeFinalStatus(run?:{status?:string;stop_reason?:any}|null){
+  const st = (run?.status||'').toLowerCase();
+  if (st && st!=='stopped') return st;
   const k = reasonKind(run?.stop_reason);
-  if (st === 'stopped' && (k === 'auto_duration' || k === 'timeout' || k === 'duration')) return 'completed';
-  return st || null;
+  return (st==='stopped' && (k==='auto_duration'||k==='timeout'||k==='duration')) ? 'completed' : (st||null);
 }
 ```
 
-**Логика таймера**
+**Elapsed-пропсы**
 
 ```ts
 const serverElapsed = results.elapsed_ms ?? run?.metrics?.elapsed_ms;
-const startedAt = run?.started_at;
-
 const propsForElapsed = isTerminal(finalStatus)
   ? { startedAt: null, msOverride: serverElapsed ?? 0 }
-  : { startedAt, msOverride: undefined };
+  : { startedAt: run?.started_at ?? null, msOverride: undefined };
 ```
 
-**Горячие патчи RPS**
+**RPS-патч**
 
 ```ts
-debounce(200, (rps: number) => {
-  schedulePatch({ append: { timeseries: { target_rps: [[Date.now(), rps]] } } }, 200);
+debounce(200, (rps:number) => {
+  schedulePatch({ append:{ timeseries:{ target_rps: [[Date.now(), rps]] } } }, 200);
 });
 ```
 
-**Порядок деклараций**
-
-```ts
-const isStarting = useGS<boolean>(s => !!(s as GlobalStore).isStarting);
-const runDisabled = !architectureId || isLoading || isStarting || durationInvalid || likelyActive;
-```
-
 ---
 
-# Приложение B — Визуализация фаз (Recharts)
+Эта версия ТЗ уже включает:
 
-* Источники фаз: `meta.phasePlan | run.plan.phases | run.config.phases + started_at | timeseries.phase`.
-* Рендер: `PhaseBands` через `ReferenceArea`, цвета из `PHASE_FILL[warmup|main|cooldown]`, `fillOpacity≈0.12–0.18`.
-* Фикс домена:
+* кэш последнего «живого» снапшота рядов (линия/фазы не исчезают),
+* фикс-домен по плану в терминале,
+* локальный тултип без «шеринга»,
+* единую палитру/легенду фаз (справа, прямоугольники, EN-названия),
+* защиту от всех замеченных TS-ошибок и регрессов статуса,
+* стабильные X-тики и «скелетные» ряды для пустых/одиночных наборов.
 
-  * Если получили `fixedDomain` (из фаз/меты) — применяем его в не-live режиме.
-  * В live — правая граница может расширяться.
-* Фолбэк-ряды:
-
-  * 0 точек → строим «скелет» `{t:x1},{t:x2}` по фазам/домену/времени.
-  * 1 точка → добавляем вторую точку `t+1`.
-* Aliases для ключей метрик:
-
-  * `throughput ↔ throughput_rps|rps`
-  * `target_rps ↔ rps_target|target`
-  * `p50_ms ↔ p50`, `p95_ms ↔ p95`, `p99_ms ↔ p99`
-  * `error_rate ↔ err_rate|errors_rate`
-
----
+Готов двигаться дальше — если хочешь, дам точечные патчи под конкретные файлы (`GenericLineChart.tsx`, `ChartsTab.tsx`, `PhaseBands.tsx/phaseColors.ts`, `ResultsPanel.tsx`).
