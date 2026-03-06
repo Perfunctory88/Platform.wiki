@@ -11,11 +11,11 @@
 
 - карточку прогона (`test_runs`)
 - таймсерии и KPI (`test_metrics`, при необходимости `test_points`)
-- UI/event feed прогона (`test_run_events`)
-- диагностические текстовые логи (`test_events`)
+- **единый event/log feed прогона (`test_events`)**
 - результаты правил/целей (`test_results`, `test_targets`, `test_entities_summary`)
 - артефакты (`test_artifacts`)
 - AI-инсайты (`test_ai_insights`)
+- persisted snapshot рядов (`test_run_series`)
 
 ---
 
@@ -29,18 +29,33 @@
 - **`test_metrics`** — SSOT по timeseries/telemetry  
   Нормализованные ряды по `entity_type/entity_id/metric/ts`.
 
-- **`test_run_events`** — SSOT по UI event feed  
-  Это лента событий, которую читает UI, REST `/events`, realtime, seek-pagination и related dashboards.
+- **`test_events`** — SSOT по event/log feed  
+  Это **единая** лента событий прогона, которую читают UI, REST `/events`, realtime, seek-pagination и related dashboards.  
+  В ней живут:
+  - lifecycle/UI events
+  - stop/drain/phase events
+  - metrics tick summaries (если нужны как feed-элементы)
+  - structured tech/debug logs
 
-- **`test_events`** — structured tech/debug log only  
-  Это не канон для UI feed. Используется для текстовых debug/info/warn/error логов, диагностики и корреляции.
+- **`test_run_series`** — SSOT по persisted final snapshot рядов  
+  Используется как быстрый финальный snapshot для `/results`.
 
 ### 2.2 Чего нельзя делать в новом коде
 
 Новый код **не должен**:
-- писать UI-события в `test_events`, если UI читает `/events`;
-- читать `test_events` как основной event feed для UI;
-- смешивать `test_run_events` и `test_events` без явного адаптера/моста.
+
+- писать event feed в одну таблицу, а читать из другой;
+- использовать `test_run_events` как активный источник данных;
+- держать два параллельных event-store для одного и того же run feed;
+- молча переключать `/events` между разными таблицами;
+- смешивать legacy log-формат и новый feed-формат без явного адаптера.
+
+### 2.3 Итоговый канон
+
+- run state → `test_runs`
+- timeseries → `test_metrics`
+- event/log feed → `test_events`
+- final snapshot → `test_run_series`
 
 ---
 
@@ -68,6 +83,7 @@
 - current/history/results headers
 - статус/тайминги прогона
 - привязка к архитектуре/профилю
+- KPI snapshot / elapsed / stop-state
 
 ---
 
@@ -95,7 +111,7 @@
 - PK `(run_id, ts, entity_type, entity_id, metric)`
 
 **Основное:**
-- `entity_type text` (`system|node|link`)
+- `entity_type text` (`system|node|link|segment|service`)
 - `entity_id`
 - `metric`
 - `value`
@@ -130,9 +146,9 @@
 
 ---
 
-## `test_run_events`
+## `test_events`
 
-**Назначение:** **канонический UI event feed прогона**.
+**Назначение:** **канонический единый feed событий и логов прогона**.
 
 **Основное:**
 - `id bigint`
@@ -143,39 +159,37 @@
 - `created_at timestamptz`
 
 **Особенности:**
-- partitioned by `created_at`
-- realtime publication
 - seek-pagination
+- realtime publication
 - индексы под `run_id + created_at desc + id desc`
+- может быть partitioned by `created_at`, если это уже внедрено/нужно
 
 **Использование:**
 - `/api/test-runs/[runId]/events`
 - realtime/stream/feed UI
 - таймлайн прогона
 - event watchdog / incremental polling
+- structured diagnostics / debug logs
 
----
+### 3.1 Как хранить разные типы записей в `test_events`
 
-## `test_events`
+Вместо отдельной tech-log таблицы используем единый формат:
 
-**Назначение:** structured tech/debug log.
+- lifecycle/UI events:
+  - `kind = 'run.started' | 'run.completed' | 'stop.requested' | ...`
+  - `payload = {...}`
 
-**Основное:**
-- `id bigserial`
-- `run_id uuid`
-- `ts timestamptz`
-- `level text` (`debug|info|warn|error`)
-- `source jsonb`
-- `code text null`
-- `message text`
-- `data jsonb null`
+- structured logs:
+  - `kind = 'log.debug' | 'log.info' | 'log.warn' | 'log.error'`
+  - `payload = { message, source?, code?, data? }`
 
-**Использование:**
-- текстовые diagnostic logs
-- debugging / correlation
-- техподробности, которые не обязаны быть частью UI feed
+- synthetic metrics/event summaries:
+  - `kind = 'metrics_tick'`
+  - `payload = { rps, p50_ms, p95_ms, p99_ms, err_rate }`
 
-> `test_events` не является каноном для пользовательской ленты `/events`, если не введён явный bridge.
+### 3.2 Требование к event feed
+
+UI, REST `/events`, polling, realtime и timeline **всегда** читают один и тот же feed: `test_events`.
 
 ---
 
@@ -292,13 +306,13 @@
 
 ### `mv_test_run_summary`
 
-Назначение:
+**Назначение:**
 - быстрый срез по run
 - duration/status/events_total/last_event_at
 
-Источник:
+**Источник:**
 - `test_runs`
-- `test_run_events`
+- `test_events`
 
 ---
 
@@ -315,7 +329,7 @@
 - fallback на недавний последний run
 
 Требование:
-- stale queued не должен перебивать более релевантный свежий last run.
+- stale queued не должен перебивать более релевантный свежий last run
 
 ---
 
@@ -350,7 +364,7 @@
 
 ### `/api/test-runs/[runId]/events`
 Читает:
-- **`test_run_events`**
+- **`test_events`**
 
 Канон:
 - сортировка `ORDER BY created_at DESC, id DESC`
@@ -362,8 +376,9 @@
 - `/api/test-runs/[runId]/events`
 
 Ожидает:
-- элементы UI feed
+- элементы event/log feed
 - стабильный incremental polling / loadMore
+- один и тот же источник для EventsTab / LogsTab / timeline UI
 
 ---
 
@@ -379,10 +394,24 @@
 
 ---
 
+## 5.6 Events ingest
+
+### `/api/test-runs/events`
+Пишет:
+- **`test_events`**
+
+Назначение:
+- ingest lifecycle/UI events
+- ingest stop/drain/phase events
+- ingest structured logs, если они относятся к run feed
+- ingest debug/info/warn/error сообщений через unified feed model
+
+---
+
 ## 6. RPC / functions
 
-## `test_run_events_page(...)`
-Каноническая RPC seek-pagination для `test_run_events`.
+## `test_events_page(...)`
+Каноническая RPC seek-pagination для `test_events`.
 
 Использование:
 - первая страница — последние N
@@ -394,16 +423,18 @@
 - `p_after_id`
 - `p_limit`
 
+> Если в переходный период сохранится старое имя RPC, допустим compatibility alias, но каноническое имя для нового кода — `test_events_page(...)`.
+
 ---
 
 ## 7. RLS / Realtime
 
-## `test_run_events`
+## `test_events`
 - RLS enabled
 - select: только если можно читать run
 - insert: только валидный владелец/доверенный writer path
 - publication: `supabase_realtime`
-- `publish_via_partition_root = true`
+- `publish_via_partition_root = true`, если используется партиционирование
 
 ## `test_runs`
 - user-bound ownership/read policies
@@ -414,37 +445,44 @@
 
 1. Создаётся запись в `test_runs`.
 2. Метрики пишутся в `test_metrics` (и/или `test_points`, если нужно).
-3. UI-события пишутся в `test_run_events`.
-4. Техлоги при необходимости пишутся в `test_events`.
-5. Results/summary пишутся в `test_results` / `test_entities_summary`.
-6. Final series snapshot сохраняется в `test_run_series`.
-7. UI читает:
+3. События и логи прогона пишутся в `test_events`.
+4. Results/summary пишутся в `test_results` / `test_entities_summary`.
+5. Final series snapshot сохраняется в `test_run_series`.
+6. UI читает:
    - current/history → `test_runs`
    - results → `test_runs` + `test_run_series`/`test_metrics`
-   - events → `test_run_events`
+   - events/logs/timeline → `test_events`
 
 ---
 
-## 9. Legacy / deprecated notes
+## 9. Legacy / removed notes
 
-### Legacy/secondary
-- `test_events` не использовать как основной UI feed
+### Removed / legacy
+- `test_run_events` — **удалена из канона**
+- новый код **не пишет** в `test_run_events`
+- новый код **не читает** `test_run_events`
 - route `/events` не должен молча переключаться между `test_events` и `test_run_events`
-- новые client hooks и repos должны явно указывать, работают ли они с:
-  - UI feed (`test_run_events`)
-  - tech logs (`test_events`)
 
 ### Naming note
-Если repo/helper работает с `test_run_events`, его имя должно это отражать.
-`testEventsRepo` допустимо только для `test_events`-логов, иначе имя вводит в заблуждение.
+Если repo/helper работает с каноническим feed, имя должно это отражать.
+
+Рекомендуемо:
+- `testEventsRepo` → для `test_events`
+- `listTestEvents` / `insertTestEvents`
+- избегать имён, которые создают иллюзию второго event-store
 
 ---
 
 ## 10. Короткие правила для нового кода
 
-- UI timeline/realtime/pagination → только `test_run_events`
-- text/debug log → `test_events`
+- UI timeline / realtime / pagination → только `test_events`
+- structured logs → тоже `test_events`
 - run state → `test_runs`
 - timeseries → `test_metrics`
 - final snapshot → `test_run_series`
-- не смешивать write-path и read-path между `test_events` и `test_run_events` без явного адаптера
+- не держать второй параллельный event-store
+- не смешивать write-path и read-path между разными event-таблицами
+- если нужен bridge из legacy-формата — он должен быть явным и временным
+```
+
+
